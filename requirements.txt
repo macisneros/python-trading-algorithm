@@ -1,0 +1,9 @@
+yfinance
+pandas
+numpy
+matplotlib
+seaborn
+riskfolio-lib
+quantstats
+plotly
+openpyxl

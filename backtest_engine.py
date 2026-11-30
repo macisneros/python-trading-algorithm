@@ -50,59 +50,51 @@ class BacktestEngine:
         self.tickers = list(y_diario.columns)
 
     def ejecutar_backtest(
-        self,
-        modelo: str = 'RP',
-        freq_meses: int = 3,
-        ventana_meses: int = 12,
-        P: pd.DataFrame | None = None,
-        Q: pd.DataFrame | None = None
+            self,
+            modelo: str = 'RP',
+            freq_meses: int = 3,
+            ventana_meses: int | None = None,
+            P: pd.DataFrame | None = None,
+            Q: pd.DataFrame | None = None
     ) -> pd.Series:
         """
-        Ejecuta la simulación histórica de una estrategia con rebalanceo periódico.
+        Ejecuta la simulación histórica fuera de muestra (Out-of-Sample) para un modelo dado.
 
         Args:
-            modelo (str, optional): Estrategia a simular ('RP' para Risk Parity,
-                'MinRisk' para Mínima Varianza, 'BL' para Black-Litterman o 'Sharpe'
-                para Máximo Ratio de Sharpe). Por defecto es 'RP'.
-            freq_meses (int, optional): Frecuencia de rebalanceo en meses
-                (ej. 3 = trimestral). Por defecto es 3.
-            ventana_meses (int, optional): Tamaño de la ventana móvil histórica en
-                meses usada para calibrar cada rebalanceo. Por defecto es 12.
-            P (pd.DataFrame | None, optional): Matriz de selección de activos para
-                las opiniones de Black-Litterman (requerida si modelo == 'BL').
-            Q (pd.DataFrame | None, optional): Vector de retornos esperados de las
-                opiniones de Black-Litterman (requerido si modelo == 'BL').
+            modelo (str): Estrategia a simular ('RP', 'MinRisk', 'BL' o 'Sharpe').
+            freq_meses (int): Frecuencia de rebalanceo en meses (ej. 3 = trimestral).
+            ventana_meses (int | None): Meses de historia por ventana; None activa el cálculo automático.
+            P (pd.DataFrame | None): Matriz de selección de activos para Black-Litterman.
+            Q (pd.DataFrame | None): Vector de retornos esperados de las views para Black-Litterman.
 
         Returns:
-            pd.Series: Serie temporal de retornos diarios netos de comisiones de la
-                estrategia durante el periodo fuera de muestra (out-of-sample).
+            pd.Series: Serie temporal de retornos diarios netos de comisiones de la estrategia.
         """
-        # Seleccionar los cierres de mes en los que corresponde recalibrar pesos
+        # 1. Resolver tamaño de ventana móvil (automático o fijo)
+        ventana_meses = self._resolver_ventana(ventana_meses)
+
+        # 2. Definir calendario de fechas de rebalanceo a partir del fin de la primera ventana
         fechas_reb = self.y_mensual.index[ventana_meses::freq_meses]
 
         # Inicializar pesos equiponderados (1/N) antes del primer rebalanceo
         pesos_actuales = np.array([1.0 / len(self.tickers)] * len(self.tickers))
 
-        # Definir el rango diario de evaluación desde el primer rebalanceo en adelante
+        # Acotar el periodo de evaluación diaria desde el primer rebalanceo en adelante
         fechas_eval = self.y_diario.loc[fechas_reb[0]:].index
         retornos_port = []
 
-        # Mapear cada mes de rebalanceo a su primer día hábil disponible en y_diario
-        # para ejecutar la operación al inicio del periodo sin usar datos futuros
+        # 3. Mapear cada fecha mensual de rebalanceo al primer día hábil bursátil de ese mes
         primeros_dias_reb = set()
         for f_reb in fechas_reb:
             dias_mes = self.y_diario[self.y_diario.index.to_period('M') == f_reb.to_period('M')].index
             if len(dias_mes) > 0:
                 primeros_dias_reb.add(dias_mes[0])
 
-        # Iterar día a día sobre todo el horizonte de evaluación out-of-sample
+        # 4. Bucle diario de simulación (sin look-ahead bias)
         for fecha in fechas_eval:
             if fecha in primeros_dias_reb:
-                # Extraer únicamente los últimos `ventana_meses` disponibles hasta la fecha
+                # Extraer únicamente los últimos `ventana_meses` cerrados hasta la fecha actual
                 hist_m = self.y_mensual.loc[:fecha].iloc[-ventana_meses:]
-
-                # Recalibrar pesos según el modelo seleccionado; si el solver falla,
-                # conservar la asignación vigente como medida de seguridad (fallback)
                 try:
                     if modelo == 'RP':
                         w_nuevo = self.optimizer.optimizar_risk_parity(datos_ventana=hist_m).values
@@ -113,46 +105,68 @@ class BacktestEngine:
                     else:
                         w_nuevo = self.optimizer.optimizar_sharpe(datos_ventana=hist_m).values
                 except Exception:
+                    # Fallback: mantener pesos vigentes si el optimizador numérico no converge
                     w_nuevo = pesos_actuales
 
-                # Calcular rotación total de cartera (turnover = suma de cambios absolutos)
-                # y descontar el costo de transacción en puntos básicos (1 bp = 0.0001)
+                # Calcular rotación de cartera (turnover) y descontar costos de transacción
                 turnover = np.sum(np.abs(w_nuevo - pesos_actuales))
                 costo = turnover * (self.costo_bps / 10000.0)
                 pesos_actuales = w_nuevo
             else:
-                # En días sin rebalanceo no se incurre en costos de transacción
                 costo = 0.0
 
-            # Calcular el retorno neto del portafolio en la jornada actual
+            # Calcular retorno neto del portafolio en el día t
             ret_dia = np.dot(self.y_diario.loc[fecha].values, pesos_actuales) - costo
             retornos_port.append(ret_dia)
 
-            # Actualizar las ponderaciones al cierre del día por deriva del mercado (drift):
-            # los activos que suben ganan participación relativa dentro de la cartera
+            # Actualizar ponderaciones al cierre por deriva natural del mercado (drift diario)
             pesos_actuales = pesos_actuales * (1.0 + self.y_diario.loc[fecha].values)
             pesos_actuales /= np.sum(pesos_actuales)
 
         return pd.Series(retornos_port, index=fechas_eval, name=modelo)
 
-    def calcular_equal_weight(self, ventana_meses: int = 12) -> pd.Series:
+    def _resolver_ventana(self, ventana_meses: int | None) -> int:
         """
-        Calcula la serie de retornos diarios de una cartera equiponderada (1/N)
-        alineada exactamente al mismo periodo fuera de muestra que las estrategias.
+        Determina dinámicamente el tamaño de la ventana móvil de estimación (en meses).
+        Si `ventana_meses` es None, calcula una ventana segura (T >= 2 * N y mínimo 12 meses)
+        para garantizar estabilidad numérica al invertir matrices de covarianza.
 
         Args:
-            ventana_meses (int, optional): Número de meses iniciales excluidos
-                para empatar con el arranque del backtesting. Por defecto es 12.
+            ventana_meses (int | None): Ventana fija solicitada por el usuario, o None para modo automático.
 
         Returns:
-            pd.Series: Retornos diarios de la referencia Equal Weight (1/N).
+            int: Número de meses que se utilizarán en cada ventana de estimación.
         """
+        # Si el usuario especificó un número fijo de meses, respetar ese parámetro
+        if ventana_meses is not None:
+            return ventana_meses
+
+        # Regla empírica: al menos el doble de observaciones mensuales que activos (T >= 2 * N)
+        n_activos = len(self.tickers)
+        ventana_auto = max(12, n_activos * 2)
+
+        # Tope de seguridad: asegurar al menos 6 meses disponibles para evaluación Out-of-Sample
+        max_permitido = max(12, len(self.y_mensual) - 6)
+        return min(ventana_auto, max_permitido)
+
+    def calcular_equal_weight(self, ventana_meses: int | None = None) -> pd.Series:
+        """
+        Calcula la serie de retornos diarios de un portafolio pasivo equiponderado (1/N)
+        alineado exactamente con la misma fecha de inicio que `ejecutar_backtest`.
+
+        Args:
+            ventana_meses (int | None): Ventana de alineación inicial; None usa el cálculo automático.
+
+        Returns:
+            pd.Series: Serie temporal de retornos diarios del benchmark interno Equal Weight.
+        """
+        # Usar exactamente la misma ventana resuelta para garantizar igualdad de fechas Out-of-Sample
+        ventana_meses = self._resolver_ventana(ventana_meses)
         fechas_reb = self.y_mensual.index[ventana_meses:]
         fechas_eval = self.y_diario.loc[fechas_reb[0]:].index
 
-        # Asignar peso idéntico (1/N) a cada activo del universo
+        # Ponderación constante 1/N para todos los activos
         w_ew = np.array([1.0 / len(self.tickers)] * len(self.tickers))
         ret_ew = (self.y_diario.loc[fechas_eval] * w_ew).sum(axis=1)
         ret_ew.name = 'Equal_Weight'
-
         return ret_ew

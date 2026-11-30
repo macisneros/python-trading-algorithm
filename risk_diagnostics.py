@@ -96,28 +96,31 @@ class RiskDiagnostics:
         fig_cluster.savefig(os.path.join(self.output_dir, 'clusters_activos.png'), dpi=300, bbox_inches='tight')
         plt.close('all')
 
-    def diagnosticar_matriz_covarianza(self, ventana_meses: int = 12) -> pd.DataFrame:
+    def diagnosticar_matriz_covarianza(self, ventana_meses: int | None = None) -> pd.DataFrame:
         """
         Evalúa la estabilidad numérica de la matriz de covarianzas muestral (ddof=1)
         frente al tamaño de muestra T y número de activos N (Benninga Cap. 8).
 
+        Si `ventana_meses` es None, calcula automáticamente una ventana segura
+        (T >= 2 * N y mínimo 12 meses) coherente con BacktestEngine.
+
         Por qué importa:
-        - Si T es cercano a N (ej. 12 meses para 11 activos), la matriz está mal condicionada.
+        - Si T es cercano o menor a N (ej. 12 meses para 13 activos), la matriz es singular o mal condicionada.
         - Un Número de Condición (Condition Number) > 100 indica alta sensibilidad al ruido
           al invertir la matriz (Sigma^-1) en optimización Media-Varianza, justificando
           el uso de Risk Parity, Black-Litterman o estimadores Shrinkage (Ledoit-Wolf).
-
-        Args:
-            ventana_meses (int, optional): Longitud de la ventana móvil de backtesting.
-
-        Returns:
-            pd.DataFrame: Diagnóstico numérico exportado a 'diagnostico_covarianza_benninga.xlsx'.
         """
         T_total, N = self.y_mensual.shape
+
+        # Resolver ventana automáticamente si viene en None desde config.VENTANA_EST_MESES
+        if ventana_meses is None:
+            ventana_auto = max(12, N * 2)
+            max_permitido = max(12, T_total - 6)
+            ventana_meses = min(ventana_auto, max_permitido)
+
         cov_completa = self.y_mensual.cov(ddof=1) * 12
         cov_ventana = self.y_mensual.tail(ventana_meses).cov(ddof=1) * 12
 
-        # El número de condición mide el cociente entre el autovalor máximo y el mínimo
         cond_completa = float(np.linalg.cond(cov_completa.values))
         cond_ventana = float(np.linalg.cond(cov_ventana.values))
 

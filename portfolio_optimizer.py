@@ -1,12 +1,24 @@
+"""
+Módulo de Optimización Cuantitativa de Portafolios (portfolio_optimizer.py)
+--------------------------------------------------------------------------
+Implementa los motores de optimización estática y analítica del sistema:
+- Modelos numéricos: Media-Varianza (Max Sharpe y Min Risk), Risk Parity y
+  Black-Litterman Bayesiano anclado a una prima de riesgo estructural (EMRP).
+- Teoría financiera de Benninga (Cap. 8 y 9): Resolución analítica cerrada
+  de la envolvente (Proposición 1), Portafolio Ortogonal Zero-Beta (Black 1972),
+  Auditoría de Eficiencia Media-Varianza (Proposiciones 3-4), Teorema de Separación
+  de Dos Fondos (Black) e impacto de restricciones de ventas en corto.
+"""
+
 import os
+import io
+import contextlib
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import riskfolio as rp
 from scipy import stats
 
-import io
-import contextlib
 
 class PortfolioOptimizer:
     """
@@ -24,11 +36,18 @@ class PortfolioOptimizer:
         output_dir: str = 'outputs'
     ):
         """
-        Parámetros:
-        - y_mensual: DataFrame con retornos mensuales de los activos.
-        - rf_mensual: Tasa libre de riesgo en frecuencia mensual.
-        - emrp_mensual: Equity Market Risk Premium estructural mensualizado (Luehrman).
-        - method_cov: 'hist' (muestral) o 'ledoit' (Shrinkage de Ledoit-Wolf para estabilidad).
+        Inicializa el optimizador con los retornos mensuales y los parámetros de riesgo.
+
+        Args:
+            y_mensual (pd.DataFrame): Matriz de retornos mensuales históricos por activo.
+            rf_mensual (float, optional): Tasa libre de riesgo mensual. Por defecto 0.04/12.
+            emrp_mensual (float, optional): Prima de riesgo de mercado estructural (Luehrman)
+                mensualizada, usada para calibrar la aversión al riesgo (delta) en
+                Black-Litterman. Por defecto 0.055/12.
+            method_cov (str, optional): Estimador de matriz de covarianza ('hist' para
+                muestral o 'ledoit' para Shrinkage de Ledoit-Wolf). Por defecto 'ledoit'.
+            output_dir (str, optional): Directorio de salida para Excel y gráficos.
+                Por defecto 'outputs'.
         """
         self.y_mensual = y_mensual
         self.rf_mensual = rf_mensual
@@ -37,52 +56,125 @@ class PortfolioOptimizer:
         self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
 
-    def _crear_portafolio_base(self, datos_ventana: pd.DataFrame, permitir_cortos: bool = False) -> rp.Portfolio:
+    def _crear_portafolio_base(
+        self,
+        datos_ventana: pd.DataFrame,
+        permitir_cortos: bool = False
+    ) -> rp.Portfolio:
+        """
+        Instancia y calibra un objeto base `rp.Portfolio` de Riskfolio-Lib con los
+        momentos estadísticos (media histórica y covarianza seleccionada).
+
+        Args:
+            datos_ventana (pd.DataFrame): Ventana de retornos mensuales a utilizar.
+            permitir_cortos (bool, optional): Si es True, habilita posiciones cortas
+                (hasta 100% corto y 200% largo). Si es False, impone restricción Long-Only.
+
+        Returns:
+            rp.Portfolio: Objeto de portafolio listo para ejecutar el solver.
+        """
         port = rp.Portfolio(returns=datos_ventana)
         port.assets_stats(method_mu='hist', method_cov=self.method_cov)
         port.alpha = 0.05
+
         if permitir_cortos:
             port.sht = True
             port.uppersht = 1.0
             port.upperlng = 2.0
+
         return port
 
-    def optimizar_sharpe(self, datos_ventana: pd.DataFrame = None, permitir_cortos: bool = False) -> pd.Series:
+    def optimizar_sharpe(
+        self,
+        datos_ventana: pd.DataFrame = None,
+        permitir_cortos: bool = False
+    ) -> pd.Series:
+        """
+        Calcula el portafolio tangente que maximiza el Ratio de Sharpe clásico (Media-Varianza).
+
+        Args:
+            datos_ventana (pd.DataFrame, optional): Subconjunto de datos (usado en rolling
+                backtest). Si es None, emplea todo `self.y_mensual`.
+            permitir_cortos (bool, optional): Habilita o restringe ventas en corto.
+
+        Returns:
+            pd.Series: Ponderaciones óptimas indexadas por ticker.
+        """
         df = self.y_mensual if datos_ventana is None else datos_ventana
         port = self._crear_portafolio_base(df, permitir_cortos=permitir_cortos)
         w = port.optimization(model='Classic', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=True)
         return w['weights']
 
-    def optimizar_min_risk(self, datos_ventana: pd.DataFrame = None, permitir_cortos: bool = False) -> pd.Series:
+    def optimizar_min_risk(
+        self,
+        datos_ventana: pd.DataFrame = None,
+        permitir_cortos: bool = False
+    ) -> pd.Series:
+        """
+        Calcula el Portafolio de Mínima Varianza Global (GMVP) minimizando la volatilidad
+        total sin imponer un objetivo de retorno mínimo.
+
+        Args:
+            datos_ventana (pd.DataFrame, optional): Subconjunto de datos históricos.
+            permitir_cortos (bool, optional): Habilita o restringe ventas en corto.
+
+        Returns:
+            pd.Series: Ponderaciones óptimas indexadas por ticker.
+        """
         df = self.y_mensual if datos_ventana is None else datos_ventana
         port = self._crear_portafolio_base(df, permitir_cortos=permitir_cortos)
         w = port.optimization(model='Classic', rm='MV', obj='MinRisk', rf=self.rf_mensual, hist=True)
         return w['weights']
 
     def optimizar_risk_parity(self, datos_ventana: pd.DataFrame = None) -> pd.Series:
+        """
+        Calcula la cartera de Paridad de Riesgo (Equal Risk Contribution), donde cada
+        activo contribuye exactamente en la misma proporción (1/N) al riesgo total del portafolio.
+
+        Args:
+            datos_ventana (pd.DataFrame, optional): Subconjunto de datos históricos.
+
+        Returns:
+            pd.Series: Ponderaciones óptimas Long-Only indexadas por ticker.
+        """
         df = self.y_mensual if datos_ventana is None else datos_ventana
         port = self._crear_portafolio_base(df, permitir_cortos=False)
         w = port.rp_optimization(model='Classic', rm='MV', rf=self.rf_mensual, b=None, hist=True)
         return w['weights']
 
     def optimizar_black_litterman(
-            self,
-            P: pd.DataFrame,
-            Q: pd.DataFrame,
-            datos_ventana: pd.DataFrame = None
+        self,
+        P: pd.DataFrame,
+        Q: pd.DataFrame,
+        datos_ventana: pd.DataFrame = None
     ) -> pd.Series:
-        """Calcula pesos Bayesianos anclando delta al EMRP estructural."""
+        """
+        Calcula pesos óptimos Bayesianos combinando el equilibrio de mercado (prior 1/N)
+        con las opiniones subjetivas del gestor (matrices P y Q), anclando el parámetro
+        de aversión al riesgo (delta) a la prima de riesgo estructural (EMRP).
+
+        Args:
+            P (pd.DataFrame): Matriz K x N de selección de activos para cada opinión.
+            Q (pd.DataFrame): Vector K x 1 con los retornos esperados mensuales de las opiniones.
+            datos_ventana (pd.DataFrame, optional): Subconjunto de datos históricos.
+
+        Returns:
+            pd.Series: Ponderaciones posteriores óptimas indexadas por ticker.
+        """
         df = self.y_mensual if datos_ventana is None else datos_ventana
         port = self._crear_portafolio_base(df, permitir_cortos=False)
 
+        # Definir pesos de equilibrio referenciales equiponderados (1/N)
         n = df.shape[1]
         w_eq = pd.DataFrame([1.0 / n] * n, index=df.columns, columns=['Weights'])
 
+        # Calibrar aversión al riesgo estructural: delta = EMRP / Varianza_Equilibrio
         cov_matrix = port.cov.values
         w_vec = w_eq.values.flatten()
         var_eq = float(w_vec.T @ cov_matrix @ w_vec)
         delta_estructural = self.emrp_mensual / var_eq if var_eq > 0 else 2.5
 
+        # Suprimir mensajes internos de consola de Riskfolio durante el cálculo Bayesiano
         with contextlib.redirect_stdout(io.StringIO()):
             port.blacklitterman_stats(
                 P=P,
@@ -93,24 +185,32 @@ class PortfolioOptimizer:
                 eq=True
             )
 
+        # Maximizar Ratio de Sharpe usando los retornos y covarianza posteriores (hist=False)
         w = port.optimization(model='BL', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=False)
         return w['weights']
 
     # =========================================================================
-    # NUEVOS MÉTODOS BASADOS EN BENNINGA CAP. 9 (PROPOSICIONES 1 A 5)
+    # MÉTODOS ANALÍTICOS BASADOS EN BENNINGA CAP. 9 (PROPOSICIONES 1 A 5)
     # =========================================================================
 
     def resolver_envolvente_analitica(self, constante_c_anual: float = None) -> pd.Series:
         """
         Implementa la Proposición 1 de Benninga (Cap. 9, Sec. 9.3 / 9.5):
         Calcula en un solo paso matricial cerrado el portafolio envolvente tangente
-        a partir de una constante c (por defecto c = rf_anual):
+        a partir de una constante `c` (por defecto `c = rf_anual`):
             z = Sigma^-1 * (E(r) - c)
             x = z / sum(z)
 
         Nota: Esta solución corresponde a la frontera envolvente sin restricciones
         de ventas en corto y sirve como validador analítico exacto frente a los
         optimizadores numéricos.
+
+        Args:
+            constante_c_anual (float, optional): Tasa de referencia anualizada (intercepto).
+                Si es None, utiliza `self.rf_mensual * 12`.
+
+        Returns:
+            pd.Series: Ponderaciones analíticas exactas de la envolvente.
         """
         if constante_c_anual is None:
             constante_c_anual = self.rf_mensual * 12
@@ -118,6 +218,7 @@ class PortfolioOptimizer:
         mu_anual = self.y_mensual.mean().values * 12
         cov_anual = self.y_mensual.cov().values * 12
 
+        # Resolver el sistema lineal Sigma * z = (mu - c) y normalizar pesos para sumar 1
         exceso = mu_anual - constante_c_anual
         z = np.linalg.solve(cov_anual, exceso)
         w_analitico = z / np.sum(z)
@@ -132,12 +233,18 @@ class PortfolioOptimizer:
 
         El retorno esperado de Z(P), E(r_Z), representa la 'tasa libre de riesgo implícita'
         (intercepto en el eje Y de la recta tangente a P cuando no existe activo libre de riesgo).
+
+        Args:
+            w_eficiente (pd.Series): Vector de pesos del portafolio envolvente de referencia P.
+
+        Returns:
+            dict: Diccionario con los pesos de Z(P), el retorno implícito anual (%),
+                la volatilidad anual (%) y la verificación de ortogonalidad Cov(P, Z).
         """
         mu_anual = self.y_mensual.mean().values * 12
         cov_anual = self.y_mensual.cov().values * 12
-        ones = np.ones(len(mu_anual))
 
-        # Dos portafolios base de la envolvente (c1 = 0 y c2 = rf) según Proposición 1 y 2
+        # Obtener dos portafolios base sobre la envolvente (c1 = 0 y c2 = rf)
         w_c0 = self.resolver_envolvente_analitica(constante_c_anual=0.0).values
         w_crf = self.resolver_envolvente_analitica(constante_c_anual=self.rf_mensual * 12).values
 
@@ -145,7 +252,7 @@ class PortfolioOptimizer:
         cov_p_c0 = float(wp.T @ cov_anual @ w_c0)
         cov_p_crf = float(wp.T @ cov_anual @ w_crf)
 
-        # Buscamos alpha tal que Cov(P, alpha * w_c0 + (1 - alpha) * w_crf) = 0
+        # Hallar escalar alpha tal que Cov(P, alpha * w_c0 + (1 - alpha) * w_crf) = 0
         denom = cov_p_c0 - cov_p_crf
         if abs(denom) < 1e-12:
             alpha = 0.0
@@ -175,6 +282,12 @@ class PortfolioOptimizer:
 
         Permite cuantificar qué tanto se desvían estrategias heurísticas (Risk Parity,
         Black-Litterman, Equal Weight) de la frontera eficiente pura de Markowitz.
+
+        Args:
+            pesos_modelos (pd.DataFrame): Tabla con los pesos de cada modelo en columnas.
+
+        Returns:
+            pd.DataFrame: Auditoría teórica exportada también a 'auditoria_eficiencia_benninga.xlsx'.
         """
         mu_activos = self.y_mensual.mean().values * 12
         cov_anual = self.y_mensual.cov().values * 12
@@ -185,10 +298,11 @@ class PortfolioOptimizer:
             var_p = float(wp.T @ cov_anual @ wp)
             mu_p = float(wp @ mu_activos)
 
-            # Beta de cada activo i respecto al portafolio P: Cov(r_i, r_P) / Var(r_P)
+            # Calcular la beta interna de cada activo i respecto al portafolio evaluado P
             cov_i_p = cov_anual @ wp
             betas_i_p = cov_i_p / var_p
 
+            # Regresión transversal de retornos esperados contra betas respecto a P
             slope, intercept, r_val, p_val, _ = stats.linregress(betas_i_p, mu_activos)
             r2_eficiencia = (r_val ** 2) * 100
 
@@ -209,11 +323,28 @@ class PortfolioOptimizer:
         return df_audit
 
     # =========================================================================
-    # MÉTODOS DE FRONTERA DEL CAP. 8 Y CONSOLIDACIÓN
+    # MÉTODOS DE FRONTERA DEL CAP. 8 Y CONSOLIDACIÓN DE REPORTES
     # =========================================================================
 
-    def reconstruir_frontera_black(self, w_x: pd.Series, w_y: pd.Series, n_puntos: int = 25) -> pd.DataFrame:
-        """Teorema de Black (Two-Fund Separation): combinación convexa de dos portafolios."""
+    def reconstruir_frontera_black(
+        self,
+        w_x: pd.Series,
+        w_y: pd.Series,
+        n_puntos: int = 25
+    ) -> pd.DataFrame:
+        """
+        Aplica el Teorema de Black (Two-Fund Separation): genera combinaciones convexas
+        entre dos portafolios eficientes `w_x` y `w_y` para trazar la frontera eficiente
+        y exportar la tabla de ponderaciones interpoladas a Excel.
+
+        Args:
+            w_x (pd.Series): Primer portafolio eficiente (ej. Max Sharpe).
+            w_y (pd.Series): Segundo portafolio eficiente (ej. Min Risk).
+            n_puntos (int, optional): Número de combinaciones discretas entre 0 y 1.
+
+        Returns:
+            pd.DataFrame: Tabla con retorno, volatilidad, Sharpe y pesos por activo.
+        """
         mu_vec = self.y_mensual.mean().values * 12
         cov_mat = self.y_mensual.cov().values * 12
 
@@ -247,8 +378,15 @@ class PortfolioOptimizer:
         df_black.to_excel(os.path.join(self.output_dir, 'frontera_teorema_black.xlsx'), index=False)
         return df_black
 
-    def comparar_fronteras_restriccion(self, n_puntos: int = 35):
-        """Compara Frontera Eficiente Long-Only vs Frontera Envolvente con Ventas en Corto."""
+    def comparar_fronteras_restriccion(self, n_puntos: int = 35) -> None:
+        """
+        Compara visualmente la Frontera Eficiente restringida (Long-Only) frente a
+        la Frontera Envolvente sin restricción de ventas en corto (Benninga Cap. 8),
+        evidenciando la pérdida de eficiencia impuesta por la restricción de no negatividad.
+
+        Args:
+            n_puntos (int, optional): Resolución de puntos de cada frontera.
+        """
         mu_vec = self.y_mensual.mean().values * 12
         cov_mat = self.y_mensual.cov().values * 12
         rf_anual = self.rf_mensual * 12
@@ -285,7 +423,19 @@ class PortfolioOptimizer:
         plt.close()
 
     def comparar_y_exportar_modelos(self, P: pd.DataFrame, Q: pd.DataFrame) -> pd.DataFrame:
-        """Ejecuta los 4 modelos principales, valida analíticamente y exporta reportes."""
+        """
+        Orquesta la optimización estática de los 4 modelos principales (Max Sharpe,
+        Min Risk, Risk Parity y Black-Litterman), exporta sus pesos a Excel, genera
+        los gráficos de asignación (dona) y la Frontera Eficiente conjunta, y ejecuta
+        los reportes complementarios de Benninga Cap. 8 y 9.
+
+        Args:
+            P (pd.DataFrame): Matriz de opiniones para Black-Litterman.
+            Q (pd.DataFrame): Vector de retornos esperados mensuales para Black-Litterman.
+
+        Returns:
+            pd.DataFrame: Tabla consolidada con las ponderaciones óptimas de los 4 modelos.
+        """
         w_sharpe = self.optimizar_sharpe()
         w_min = self.optimizar_min_risk()
         w_rp = self.optimizar_risk_parity()
@@ -299,7 +449,7 @@ class PortfolioOptimizer:
         })
         tabla_pesos.to_excel(os.path.join(self.output_dir, 'pesos_modelos_estaticos.xlsx'))
 
-        # Crear subcarpeta 'optimizacion' dentro de self.output_dir
+        # Crear subcarpeta 'optimizacion' para las gráficas individuales de composición
         carpeta_opt = os.path.join(self.output_dir, 'optimizacion')
         os.makedirs(carpeta_opt, exist_ok=True)
 
@@ -340,7 +490,7 @@ class PortfolioOptimizer:
             t_factor=12
         )
 
-        # Superponer Min Risk, Risk Parity y Black-Litterman sobre el mismo gráfico
+        # Superponer Min Risk, Risk Parity y Black-Litterman sobre el mismo plano Riesgo-Retorno
         mu_anual = port.mu.values.flatten() * 12
         cov_anual = port.cov.values * 12
 
@@ -368,7 +518,6 @@ class PortfolioOptimizer:
         ax.legend(loc='upper left', frameon=True)
         plt.title('Frontera Eficiente y Comparación de Modelos (Anualizado)')
         fig_frontier = ax.figure if hasattr(ax, 'figure') else plt.gcf()
-        # AHORA (directo en la raíz outputs/):
         fig_frontier.savefig(os.path.join(self.output_dir, 'frontera_eficiente.png'), dpi=300)
         plt.close('all')
 

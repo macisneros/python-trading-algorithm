@@ -1,3 +1,17 @@
+"""
+Módulo de Diagnóstico Estadístico, Estructural y Fundamental (risk_diagnostics.py)
+--------------------------------------------------------------------------------
+Implementa las herramientas de análisis exploratorio y validación teórica del
+universo de activos (basadas en Luehrman y Benninga Cap. 8):
+- Regímenes de volatilidad móvil (rolling volatility).
+- Correlaciones lineales y clustering jerárquico (Ward).
+- Condicionamiento numérico de matrices de covarianza (Condition Number).
+- Descomposición de riesgo sistemático vs. idiosincrático (CAPM Beta y R²).
+- Incertidumbre de estimación (Error Estándar) y no-normalidad (Skew, Curtosis).
+- Evaluación de activos externos mediante la Portfolio Improvement Rule (PIR).
+- Diagnóstico fundamental de solvencia crediticia (Altman Z-Score).
+"""
+
 import os
 import numpy as np
 import pandas as pd
@@ -16,17 +30,34 @@ class RiskDiagnostics:
     """
 
     def __init__(self, y_diario: pd.DataFrame, y_mensual: pd.DataFrame, output_dir: str = 'outputs'):
+        """
+        Inicializa el motor de diagnósticos con las series de retornos y carpeta de salida.
+
+        Args:
+            y_diario (pd.DataFrame): Retornos diarios de los activos del universo.
+            y_mensual (pd.DataFrame): Retornos mensuales de los activos del universo.
+            output_dir (str, optional): Ruta del directorio para exportar reportes Excel
+                y gráficas PNG/HTML. Por defecto es 'outputs'.
+        """
         self.y_diario = y_diario
         self.y_mensual = y_mensual
         self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
 
-    def analizar_volatilidad_movil(self, ticker: str = None, ventana: int = 22):
-        """Grafica la volatilidad móvil anualizada frente a la volatilidad incondicional para uno o todos los activos."""
+    def analizar_volatilidad_movil(self, ticker: str = None, ventana: int = 22) -> None:
+        """
+        Grafica la volatilidad móvil anualizada frente a la volatilidad incondicional
+        promedio para detectar agrupamiento de volatilidad (volatility clustering).
+
+        Args:
+            ticker (str, optional): Símbolo específico a graficar. Si es None, genera
+                un gráfico individual para cada activo en `outputs/volatilidad/`.
+            ventana (int, optional): Ventana móvil en días bursátiles (22 ≈ 1 mes).
+        """
         carpeta_vol = os.path.join(self.output_dir, 'volatilidad')
         os.makedirs(carpeta_vol, exist_ok=True)
 
-        # Si se pasa un ticker válido se grafica solo ese; si es None, se grafican todos
+        # Seleccionar un activo puntual o todo el universo si no se especifica ticker
         tickers_a_graficar = [ticker] if (ticker and ticker in self.y_diario.columns) else self.y_diario.columns
 
         for activo in tickers_a_graficar:
@@ -44,9 +75,13 @@ class RiskDiagnostics:
             plt.savefig(os.path.join(carpeta_vol, f'volatilidad_movil_{activo}.png'), dpi=300)
             plt.close()
 
-    def graficar_correlaciones_y_clusters(self):
-        """Genera mapa de calor triangular y dendrograma jerárquico de activos."""
+    def graficar_correlaciones_y_clusters(self) -> None:
+        """
+        Genera el mapa de calor triangular de correlaciones mensuales y el dendrograma
+        jerárquico aglomerativo (método de Ward) para identificar clústeres de riesgo.
+        """
         corr = self.y_mensual.corr()
+        # Ocultar el triángulo superior redundante de la matriz simétrica
         mask = np.triu(np.ones_like(corr, dtype=bool))
 
         plt.figure(figsize=(9, 7))
@@ -55,7 +90,7 @@ class RiskDiagnostics:
         plt.savefig(os.path.join(self.output_dir, 'correlaciones.png'), dpi=300, bbox_inches='tight')
         plt.close('all')
 
-        # rp.plot_clusters crea su propia figura con colorbar; no usar plt.figure() ni plt.tight_layout()
+        # rp.plot_clusters crea su propia figura con colorbar; no usar plt.figure() ni tight_layout()
         ax = rp.plot_clusters(returns=self.y_mensual, codependence='pearson', linkage='ward')
         fig_cluster = ax.figure if hasattr(ax, 'figure') else plt.gcf()
         fig_cluster.savefig(os.path.join(self.output_dir, 'clusters_activos.png'), dpi=300, bbox_inches='tight')
@@ -71,11 +106,18 @@ class RiskDiagnostics:
         - Un Número de Condición (Condition Number) > 100 indica alta sensibilidad al ruido
           al invertir la matriz (Sigma^-1) en optimización Media-Varianza, justificando
           el uso de Risk Parity, Black-Litterman o estimadores Shrinkage (Ledoit-Wolf).
+
+        Args:
+            ventana_meses (int, optional): Longitud de la ventana móvil de backtesting.
+
+        Returns:
+            pd.DataFrame: Diagnóstico numérico exportado a 'diagnostico_covarianza_benninga.xlsx'.
         """
         T_total, N = self.y_mensual.shape
         cov_completa = self.y_mensual.cov(ddof=1) * 12
         cov_ventana = self.y_mensual.tail(ventana_meses).cov(ddof=1) * 12
 
+        # El número de condición mide el cociente entre el autovalor máximo y el mínimo
         cond_completa = float(np.linalg.cond(cov_completa.values))
         cond_ventana = float(np.linalg.cond(cov_ventana.values))
 
@@ -98,7 +140,17 @@ class RiskDiagnostics:
         return diagnostico
 
     def analizar_regresion_mercado(self, benchmark_diario: pd.Series) -> pd.DataFrame:
-        """Descompone el riesgo en sistemático (R^2) e idiosincrático (1 - R^2) frente al SPY."""
+        """
+        Ejecuta una regresión lineal OLS (modelo de mercado) de cada activo contra el SPY
+        para descomponer su varianza en riesgo sistemático (R²) e idiosincrático (1 - R²).
+
+        Args:
+            benchmark_diario (pd.Series): Serie de retornos diarios del índice de referencia.
+
+        Returns:
+            pd.DataFrame: Tabla indexada por 'Ticker' con Alpha anual (%), Beta, R² (%),
+                Riesgo Idiosincrático (%) y p-value de la pendiente.
+        """
         alineado = self.y_diario.join(benchmark_diario.rename('MKT'), how='inner').dropna()
         mkt = alineado['MKT']
         resultados = []
@@ -120,7 +172,14 @@ class RiskDiagnostics:
         return df_reg
 
     def analizar_incertidumbre_estimacion(self) -> pd.DataFrame:
-        """Calcula el error estándar de la media muestral (SE = s / sqrt(T)), asimetría y curtosis."""
+        """
+        Calcula el error estándar de la media muestral (SE = sigma / sqrt(T_años)),
+        la asimetría (skewness) y el exceso de curtosis de cada activo para evidenciar
+        el riesgo de estimación en los retornos esperados y la presencia de colas pesadas.
+
+        Returns:
+            pd.DataFrame: Tabla exportada a 'incertidumbre_estimacion.xlsx'.
+        """
         T = len(self.y_mensual)
         mu_anual = self.y_mensual.mean() * 12
         vol_anual = self.y_mensual.std() * np.sqrt(12)
@@ -138,17 +197,32 @@ class RiskDiagnostics:
         return df_est
 
     def evaluar_mejora_portafolio(
-            self,
-            pesos_base: pd.Series,
-            tickers_candidatos: list,
-            start_date: str,
-            rf_anual: float = 0.04
+        self,
+        pesos_base: pd.Series,
+        tickers_candidatos: list[str],
+        start_date: str,
+        rf_anual: float = 0.04
     ) -> pd.DataFrame:
-        """Evalúa candidatos externos mediante la Regla de Mejora de Portafolio (Luehrman)."""
+        """
+        Evalúa si la incorporación marginal de activos externos mejora el Ratio de Sharpe
+        de la cartera base mediante la Portfolio Improvement Rule (Luehrman):
+            E(r_candidato) > Rf + Beta_{candidato, base} * [E(r_base) - Rf]
+
+        Args:
+            pesos_base (pd.Series): Ponderaciones de la cartera de referencia.
+            tickers_candidatos (list[str]): Activos externos a evaluar (ej. ['GLD', 'TLT']).
+            start_date (str): Fecha inicial para descargar el histórico de los candidatos.
+            rf_anual (float, optional): Tasa libre de riesgo anualizada.
+
+        Returns:
+            pd.DataFrame: Evaluación comparativa exportada a 'portfolio_improvement_rule.xlsx'.
+        """
+        # Construir serie mensual histórica de la cartera base
         ret_p = (self.y_mensual[pesos_base.index] @ pesos_base).rename('Portafolio_Base')
         mu_p = ret_p.mean() * 12
         var_p = ret_p.var() * 12
 
+        # Descargar y convertir a retornos mensuales los activos candidatos
         raw = yf.download(tickers_candidatos, start=start_date, auto_adjust=True, progress=False)['Close']
         if isinstance(raw, pd.Series):
             raw = raw.to_frame(name=tickers_candidatos[0])
@@ -162,9 +236,12 @@ class RiskDiagnostics:
                 continue
             r_x = alineado[ticker]
             r_base = alineado['Portafolio_Base']
+
+            # Calcular la Beta del candidato respecto al portafolio base (no respecto al SPY)
             cov_xp = np.cov(r_x, r_base)[0, 1] * 12
             beta_xp = cov_xp / var_p
 
+            # Umbral mínimo de retorno exigido para incrementar el Ratio de Sharpe
             ret_requerido = rf_anual + beta_xp * (mu_p - rf_anual)
             ret_observado = r_x.mean() * 12
             spread = ret_observado - ret_requerido
@@ -184,7 +261,7 @@ class RiskDiagnostics:
 
     def analizar_altman_zscore(self, df_fundamentales: pd.DataFrame) -> pd.DataFrame:
         """
-        Calcula el Altman Z-Score clásico para empresas públicas:
+        Calcula el Altman Z-Score clásico para empresas públicas cotizadas:
             Z = 1.2*X1 + 1.4*X2 + 3.3*X3 + 0.6*X4 + 1.0*X5
 
         Donde:
@@ -194,10 +271,16 @@ class RiskDiagnostics:
         - X4 = Market Cap / Total Liabilities (Solvencia de mercado)
         - X5 = Revenue / Total Assets (Rotación de activos)
 
-        Umbrales:
+        Umbrales de clasificación:
         - Z > 2.99: Zona Segura
         - 1.81 <= Z <= 2.99: Zona Gris (Precaución)
         - Z < 1.81: Zona de Peligro (Alto estrés financiero)
+
+        Args:
+            df_fundamentales (pd.DataFrame): Tabla contable generada por `DataHandler`.
+
+        Returns:
+            pd.DataFrame: Ratios individuales, Z-Score y clasificación exportados a Excel.
         """
         df = df_fundamentales.copy()
 
@@ -208,14 +291,14 @@ class RiskDiagnostics:
         df['X5_Rotacion'] = df['Revenue'] / df['Total_Assets']
 
         df['Altman_Z_Score'] = (
-                1.2 * df['X1_Liquidez'] +
-                1.4 * df['X2_Retenidas'] +
-                3.3 * df['X3_EBIT'] +
-                0.6 * df['X4_Solvencia_Mkt'] +
-                1.0 * df['X5_Rotacion']
+            1.2 * df['X1_Liquidez'] +
+            1.4 * df['X2_Retenidas'] +
+            3.3 * df['X3_EBIT'] +
+            0.6 * df['X4_Solvencia_Mkt'] +
+            1.0 * df['X5_Rotacion']
         )
 
-        def _clasificar(z):
+        def _clasificar(z: float) -> str:
             if pd.isna(z):
                 return 'Sin Datos'
             elif z > 2.99:
@@ -238,8 +321,15 @@ class RiskDiagnostics:
 
     def graficar_riesgo_retorno(self, abrir_navegador: bool = True) -> pd.DataFrame:
         """
-        Calcula el retorno y volatilidad anualizados de cada activo,
-        guarda el mapa interactivo en HTML y opcionalmente lo abre en el navegador.
+        Genera un gráfico interactivo en Plotly (Volatilidad Anual vs. Retorno Anual)
+        para visualizar la ubicación individual de los activos en el plano media-varianza.
+
+        Args:
+            abrir_navegador (bool, optional): Si es True, despliega el HTML interactivo
+                en el navegador predeterminado.
+
+        Returns:
+            pd.DataFrame: Tabla con retorno y volatilidad anualizados por ticker.
         """
         df_graph = pd.DataFrame({
             'Retorno Anual (%)': self.y_diario.mean() * 252 * 100,
@@ -256,10 +346,7 @@ class RiskDiagnostics:
             title='Mapa de Rentabilidad vs. Riesgo Anualizado'
         )
         fig.update_traces(textposition='top center', marker=dict(size=12))
-        fig.update_layout(
-            template='plotly_white',
-            showlegend=True
-        )
+        fig.update_layout(template='plotly_white', showlegend=True)
 
         if self.output_dir:
             fig.write_html(os.path.join(self.output_dir, 'riesgo_retorno.html'))
@@ -273,20 +360,23 @@ class RiskDiagnostics:
         """
         Calcula y exporta a Excel la media, desviación estándar, cuartiles (25%, 50%, 75%)
         y percentiles extremos (5%, 95%) de los retornos diarios y mensuales de todos los activos.
+
+        Returns:
+            tuple[pd.DataFrame, pd.DataFrame]: Tablas resumen diaria y mensual.
         """
         percentiles = [0.05, 0.25, 0.50, 0.75, 0.95]
 
-        # Resumen diario + columnas anualizadas (espacio mu-sigma)
+        # Resumen diario + métricas anualizadas
         desc_diario = self.y_diario.describe(percentiles=percentiles).T
         desc_diario['Retorno_Anualizado'] = self.y_diario.mean() * 252
         desc_diario['Volatilidad_Anualizada'] = self.y_diario.std() * np.sqrt(252)
 
-        # Resumen mensual + columnas anualizadas
+        # Resumen mensual + métricas anualizadas
         desc_mensual = self.y_mensual.describe(percentiles=percentiles).T
         desc_mensual['Retorno_Anualizado'] = self.y_mensual.mean() * 12
         desc_mensual['Volatilidad_Anualizada'] = self.y_mensual.std() * np.sqrt(12)
 
-        # Renombrar columnas al español para mayor claridad en Excel
+        # Renombrar columnas estadísticas al español para presentación ejecutiva
         nombres_cols = {
             'count': 'Observaciones',
             'mean': 'Media',
@@ -310,16 +400,17 @@ class RiskDiagnostics:
 
         return desc_diario, desc_mensual
 
-    def graficar_histogramas_retornos(self):
+    def graficar_histogramas_retornos(self) -> None:
         """
-        Genera el histograma de frecuencias de retornos mensuales para cada activo
-        con líneas de Media, Mediana (Q2) y Percentil 5% (VaR 95%) en 'outputs/distribuciones/'.
+        Genera el histograma empírico de frecuencias de retornos mensuales para cada activo
+        con líneas verticales de Media, Mediana (Q2) y Percentil 5% (VaR 95%)
+        dentro de la subcarpeta `outputs/distribuciones/`.
         """
         carpeta_dist = os.path.join(self.output_dir, 'distribuciones')
         os.makedirs(carpeta_dist, exist_ok=True)
 
         for activo in self.y_mensual.columns:
-            serie = self.y_mensual[activo].dropna() * 100  # Retornos en porcentaje (%)
+            serie = self.y_mensual[activo].dropna() * 100  # Escalar a porcentaje (%)
             media = float(serie.mean())
             mediana = float(serie.median())
             var_95 = float(np.percentile(serie, 5))
@@ -340,10 +431,13 @@ class RiskDiagnostics:
             fig.savefig(os.path.join(carpeta_dist, f'histograma_{activo}.png'), dpi=300)
             plt.close(fig)
 
-    def graficar_altman_zscore(self, df_zscore: pd.DataFrame):
+    def graficar_altman_zscore(self, df_zscore: pd.DataFrame) -> None:
         """
         Grafica el Altman Z-Score de todos los activos en barras horizontales,
-        coloreadas según los umbrales de solvencia (Zona Segura, Gris y de Peligro).
+        codificadas por color según los umbrales de solvencia (Zona Segura, Gris y de Peligro).
+
+        Args:
+            df_zscore (pd.DataFrame): Tabla generada por `analizar_altman_zscore()`.
         """
         df_plot = df_zscore.dropna(subset=['Altman_Z_Score']).sort_values('Altman_Z_Score', ascending=True)
         valores = df_plot['Altman_Z_Score']
@@ -359,8 +453,6 @@ class RiskDiagnostics:
 
         ax.axvline(1.81, color='#d62728', linestyle='--', linewidth=1.6, label='Umbral Peligro (Z = 1.81)')
         ax.axvline(2.99, color='#2ca02c', linestyle='--', linewidth=1.6, label='Umbral Zona Segura (Z = 2.99)')
-
-        # Etiquetas numéricas limpian el eje y muestran el valor exacto al final de cada barra
         ax.bar_label(barras, fmt='%.2f', padding=5, fontsize=9, fontweight='bold')
 
         ax.set_xlim(0, max(valores) * 1.15)
@@ -373,89 +465,15 @@ class RiskDiagnostics:
         fig.savefig(os.path.join(self.output_dir, 'altman_zscore_solvencia.png'), dpi=300)
         plt.close(fig)
 
-    # def graficar_incertidumbre_y_no_normalidad(self, df_incertidumbre: pd.DataFrame):
-    #     """
-    #     Genera un panel doble a partir de la tabla de incertidumbre de estimación:
-    #     1. Izquierda: Retorno Anual con barras de Error Estándar de la Media (±1 SE).
-    #     2. Derecha: Mapa de Asimetría (Skew) vs. Curtosis en Exceso respecto a la Normal (0,0).
-    #     """
-    #     carpeta_dist = os.path.join(self.output_dir, 'distribuciones')
-    #     os.makedirs(carpeta_dist, exist_ok=True)
-    #
-    #     df_plot = df_incertidumbre.copy()
-    #     if 'Ticker' in df_plot.columns:
-    #         df_plot = df_plot.set_index('Ticker')
-    #
-    #     df_ord = df_plot.sort_values('Retorno_Anual (%)', ascending=True)
-    #
-    #     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-    #
-    #     # --- PANEL 1: FOREST PLOT DE RETORNO ANUAL ± ERROR ESTÁNDAR ---
-    #     y_pos = np.arange(len(df_ord))
-    #     ax1.errorbar(
-    #         df_ord['Retorno_Anual (%)'],
-    #         y_pos,
-    #         xerr=df_ord['Error_Estandar_Media (%)'],
-    #         fmt='o',
-    #         color='#1f77b4',
-    #         ecolor='#7f7f7f',
-    #         elinewidth=2,
-    #         capsize=4,
-    #         markersize=7,
-    #         label='Retorno Anual ± 1 Error Estándar'
-    #     )
-    #     ax1.axvline(0, color='#d62728', linestyle='--', linewidth=1.2, alpha=0.8,
-    #                 label='Retorno 0% (Zona de Incertidumbre)')
-    #     ax1.set_yticks(y_pos)
-    #     ax1.set_yticklabels(df_ord.index, fontweight='bold')
-    #     ax1.set_xlabel('Retorno Anual Esperado (%)')
-    #     ax1.set_title('Incertidumbre de Estimación (Media ± Error Estándar)')
-    #     ax1.legend(loc='lower right', fontsize=8.5)
-    #     ax1.grid(alpha=0.3)
-    #
-    #     # --- PANEL 2: MAPA DE NO-NORMALIDAD (SKEW VS. EXCESO DE CURTOSIS) ---
-    #     ax2.scatter(
-    #         df_plot['Asimetria (Skew)'],
-    #         df_plot['Curtosis (Exceso)'],
-    #         s=95,
-    #         color='#ff7f0e',
-    #         edgecolor='black',
-    #         alpha=0.85,
-    #         zorder=3
-    #     )
-    #
-    #     # Líneas de referencia de distribución Normal (Skew = 0, Exceso Curtosis = 0)
-    #     ax2.axvline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
-    #     ax2.axhline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
-    #     ax2.axhline(3, color='#d62728', linestyle=':', linewidth=1.2, alpha=0.7,
-    #                 label='Alerta Colas Pesadas (Curtosis > 3)')
-    #
-    #     for ticker, fila in df_plot.iterrows():
-    #         ax2.annotate(
-    #             ticker,
-    #             (fila['Asimetria (Skew)'], fila['Curtosis (Exceso)']),
-    #             xytext=(6, 4),
-    #             textcoords='offset points',
-    #             fontsize=9,
-    #             fontweight='bold'
-    #         )
-    #
-    #     ax2.set_xlabel('Asimetría / Skew (< 0 Caídas Bruscas | > 0 Rebotes Explosivos)')
-    #     ax2.set_ylabel('Curtosis en Exceso (> 0 Colas Pesadas)')
-    #     ax2.set_title('Diagnóstico de No-Normalidad (Desviación vs. Campana de Gauss)')
-    #     ax2.legend(loc='upper left', fontsize=8.5)
-    #     ax2.grid(alpha=0.3)
-    #
-    #     fig.tight_layout()
-    #     fig.savefig(os.path.join(carpeta_dist, 'incertidumbre_y_no_normalidad.png'), dpi=300)
-    #     plt.close(fig)
-
-    def graficar_incertidumbre_y_no_normalidad(self, df_incertidumbre: pd.DataFrame):
+    def graficar_incertidumbre_y_no_normalidad(self, df_incertidumbre: pd.DataFrame) -> None:
         """
         Genera un panel doble a partir de la tabla de incertidumbre de estimación
-        y lo guarda directamente en 'outputs/incertidumbre_y_no_normalidad.png':
-        1. Izquierda: Retorno Anual con barras de Error Estándar de la Media (±1 SE).
+        y lo guarda en 'outputs/incertidumbre_y_no_normalidad.png':
+        1. Izquierda: Forest Plot del Retorno Anual con barras de Error Estándar (±1 SE).
         2. Derecha: Mapa de Asimetría (Skew) vs. Curtosis en Exceso respecto a la Normal (0,0).
+
+        Args:
+            df_incertidumbre (pd.DataFrame): Tabla generada por `analizar_incertidumbre_estimacion()`.
         """
         df_plot = df_incertidumbre.copy()
         if 'Ticker' in df_plot.columns:
@@ -499,6 +517,7 @@ class RiskDiagnostics:
             zorder=3
         )
 
+        # Líneas de referencia de distribución Normal Gaussiana (Skew = 0, Exceso Curtosis = 0)
         ax2.axvline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
         ax2.axhline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
         ax2.axhline(3, color='#d62728', linestyle=':', linewidth=1.2, alpha=0.7,
@@ -524,10 +543,13 @@ class RiskDiagnostics:
         fig.savefig(os.path.join(self.output_dir, 'incertidumbre_y_no_normalidad.png'), dpi=300)
         plt.close(fig)
 
-    def graficar_beta_y_r2(self, df_reg: pd.DataFrame):
+    def graficar_beta_y_r2(self, df_reg: pd.DataFrame) -> None:
         """
         Grafica en un panel doble el Beta contra SPY (izquierda) y la descomposición
         de varianza entre Riesgo Sistemático (R²) e Idiosincrático (1 - R²) (derecha).
+
+        Args:
+            df_reg (pd.DataFrame): Tabla generada por `analizar_regresion_mercado()`.
         """
         df_plot = df_reg.sort_values('Beta', ascending=True)
         tickers = df_plot.index
@@ -552,6 +574,7 @@ class RiskDiagnostics:
         ax2.barh(tickers, idio, left=r2, color='#d3d3d3', edgecolor='black', alpha=0.82,
                  label='Riesgo Propio / Empresa (1 - R²)')
 
+        # Etiquetar porcentajes internos dentro de cada segmento si hay espacio suficiente (>= 12%)
         for i, (val_r2, val_idio) in enumerate(zip(r2, idio)):
             if val_r2 >= 12:
                 ax2.text(val_r2 / 2, i, f'{val_r2:.1f}%', va='center', ha='center', fontsize=8.5, fontweight='bold',
@@ -571,10 +594,13 @@ class RiskDiagnostics:
         fig.savefig(os.path.join(self.output_dir, 'diagnostico_beta_r2.png'), dpi=300)
         plt.close(fig)
 
-    def graficar_mejora_portafolio(self, df_mejora: pd.DataFrame):
+    def graficar_mejora_portafolio(self, df_mejora: pd.DataFrame) -> None:
         """
         Grafica el exceso de retorno sobre el umbral requerido (Portfolio Improvement Rule).
-        Valores > 0 (verde) mejoran el Ratio de Sharpe de la cartera base.
+        Valores > 0 (verde) incrementan el Ratio de Sharpe de la cartera base al incorporarse.
+
+        Args:
+            df_mejora (pd.DataFrame): Tabla generada por `evaluar_mejora_portafolio()`.
         """
         df_plot = df_mejora.sort_values('Exceso_Sobre_Umbral (%)', ascending=True)
         tickers = df_plot.index

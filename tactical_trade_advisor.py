@@ -1,22 +1,64 @@
-import os
+"""
+Módulo de Asesoría Táctica y Sincronización de Entradas (tactical_trade_advisor.py)
+-----------------------------------------------------------------------------------
+Conecta la asignación estratégica de capital (proveniente de Black-Litterman,
+Risk Parity, Max Sharpe o Min Risk) con el timing técnico de ejecución en velas
+diarias (1D) sobre un horizonte operativo trimestral.
 
+Evalúa 9 indicadores técnicos agrupados en 4 familias (Tendencia, Momentum,
+Volatilidad y Flujo/Volumen), valida 6 estrategias de entrada independientes,
+calcula niveles dinámicos de Stop-Loss basados en ATR y genera tableros visuales
+de decisión por modelo de portafolio.
+"""
+
+import os
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
+from matplotlib.colors import ListedColormap
+from matplotlib.lines import Line2D
 
 
 class TacticalTradeAdvisor:
     """
     Motor táctico ampliado en velas diarias (1D), sincronizado con el horizonte
-    trimestral y los pesos óptimos de tu framework (Black-Litterman / HRP).
+    trimestral y los pesos óptimos del framework cuantitativo (Black-Litterman / HRP).
     Evalúa 9 indicadores de 4 familias distintas y 6 estrategias de entrada.
     """
 
     def __init__(self, capital_total: float = 100_000.0, riesgo_por_trade: float = 0.01):
+        """
+        Inicializa el asesor táctico con el capital base y el parámetro de gestión de riesgo.
+
+        Args:
+            capital_total (float, optional): Capital total del portafolio en USD.
+                Por defecto es 100,000.0.
+            riesgo_por_trade (float, optional): Fracción máxima de capital a arriesgar
+                por operación (ej. 0.01 = 1%). Por defecto es 0.01.
+        """
         self.capital_total = capital_total
         self.riesgo_por_trade = riesgo_por_trade
 
-    def _calcular_atr(self, high: pd.Series, low: pd.Series, close: pd.Series, periodo: int = 14) -> float:
+    def _calcular_atr(
+        self,
+        high: pd.Series,
+        low: pd.Series,
+        close: pd.Series,
+        periodo: int = 14
+    ) -> float:
+        """
+        Calcula el Average True Range (ATR) mediante media móvil simple sobre el True Range
+        para medir la volatilidad intradiaria real y dimensionar el Stop-Loss.
+
+        Args:
+            high (pd.Series): Precios máximos diarios.
+            low (pd.Series): Precios mínimos diarios.
+            close (pd.Series): Precios de cierre diarios.
+            periodo (int, optional): Ventana de cálculo en ruedas. Por defecto es 14.
+
+        Returns:
+            float: Valor más reciente del ATR.
+        """
         tr = pd.concat([
             high - low,
             (high - close.shift(1)).abs(),
@@ -25,19 +67,56 @@ class TacticalTradeAdvisor:
         return float(tr.rolling(periodo).mean().iloc[-1])
 
     def _calcular_rsi(self, close: pd.Series, periodo: int = 14) -> float:
+        """
+        Calcula el Índice de Fuerza Relativa (RSI) utilizando el suavizado exponencial
+        de Wilder (`alpha = 1 / periodo`) para detectar sobrecompra o sobreventa.
+
+        Args:
+            close (pd.Series): Serie de precios de cierre diarios.
+            periodo (int, optional): Periodo de cálculo. Por defecto es 14.
+
+        Returns:
+            float: Valor actual del RSI en escala de 0 a 100.
+        """
         delta = close.diff()
         gain = delta.clip(lower=0).ewm(alpha=1 / periodo, adjust=False).mean().iloc[-1]
         loss = (-delta.clip(upper=0)).ewm(alpha=1 / periodo, adjust=False).mean().iloc[-1]
         return float(100 - (100 / (1 + (gain / loss)))) if loss != 0 else 50.0
 
-    def _calcular_adx(self, high: pd.Series, low: pd.Series, close: pd.Series, periodo: int = 14) -> tuple[float, float, float]:
-        """Calcula ADX, +DI y -DI de Wilder para medir fuerza direccional."""
+    def _calcular_adx(
+        self,
+        high: pd.Series,
+        low: pd.Series,
+        close: pd.Series,
+        periodo: int = 14
+    ) -> tuple[float, float, float]:
+        """
+        Calcula el Average Directional Index (ADX), +DI y -DI de Wilder para cuantificar
+        la fuerza de la tendencia (sin importar dirección) y el dominio comprador/vendedor.
+
+        Args:
+            high (pd.Series): Precios máximos diarios.
+            low (pd.Series): Precios mínimos diarios.
+            close (pd.Series): Precios de cierre diarios.
+            periodo (int, optional): Periodo de suavizado de Wilder. Por defecto es 14.
+
+        Returns:
+            tuple[float, float, float]: Valores actuales de (ADX, +DI, -DI).
+        """
         up_move = high.diff()
         down_move = -low.diff()
 
-        plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=close.index)
-        minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=close.index)
+        # Movimientos direccionales positivos (+DM) y negativos (-DM)
+        plus_dm = pd.Series(
+            np.where((up_move > down_move) & (up_move > 0), up_move, 0.0),
+            index=close.index
+        )
+        minus_dm = pd.Series(
+            np.where((down_move > up_move) & (down_move > 0), down_move, 0.0),
+            index=close.index
+        )
 
+        # True Range y suavizado exponencial de Wilder
         tr = pd.concat([
             high - low,
             (high - close.shift(1)).abs(),
@@ -48,6 +127,7 @@ class TacticalTradeAdvisor:
         plus_di = 100 * (plus_dm.ewm(alpha=1 / periodo, adjust=False).mean() / atr_s)
         minus_di = 100 * (minus_dm.ewm(alpha=1 / periodo, adjust=False).mean() / atr_s)
 
+        # Índice direccional (DX) y su media suavizada (ADX)
         dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di)).replace([np.inf, -np.inf], 0.0)
         adx = dx.ewm(alpha=1 / periodo, adjust=False).mean()
 
@@ -63,10 +143,24 @@ class TacticalTradeAdvisor:
         precios_volume: pd.DataFrame | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
-        Retorna:
-        - cuadro_indicadores: 9 indicadores técnicos + Veredicto explícito de compra.
-        - cuadro_estrategias: Consenso de 6 estrategias de trading + Stop-Loss.
+        Evalúa el filtro macroeconómico del mercado (SPY > SMA200), los 9 indicadores
+        técnicos y las 6 estrategias de entrada para cada activo del portafolio.
+
+        Args:
+            precios_close (pd.DataFrame): Precios de cierre diarios por ticker.
+            precios_high (pd.DataFrame): Precios máximos diarios por ticker.
+            precios_low (pd.DataFrame): Precios mínimos diarios por ticker.
+            spy_close (pd.Series): Precios de cierre diarios del benchmark (SPY).
+            pesos_framework (pd.Series): Ponderaciones asignadas por el optimizador.
+            precios_volume (pd.DataFrame | None, optional): Volumen diario negociado.
+                Si se provee, calcula OBV real; si es None, usa fuerza relativa en rango 20D.
+
+        Returns:
+            tuple[pd.DataFrame, pd.DataFrame]:
+                - cuadro_indicadores: 9 indicadores técnicos + Veredicto explícito de compra.
+                - cuadro_estrategias: Consenso de 6 estrategias de trading + Stop-Loss (2 ATR).
         """
+        # Filtro de régimen general de mercado (SPY frente a su media de 200 sesiones)
         spy_actual = float(spy_close.iloc[-1])
         spy_sma200 = float(spy_close.rolling(200).mean().iloc[-1])
         mercado_alcista = spy_actual > spy_sma200
@@ -83,14 +177,14 @@ class TacticalTradeAdvisor:
             precio = float(close.iloc[-1])
             peso_obj = float(pesos_framework[ticker])
 
-            # --- 1. TENDENCIA (Medias Móviles y ADX) ---
+            # --- 1. FAMILIA DE TENDENCIA (Medias Móviles y ADX) ---
             ema_21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
             sma_20 = float(close.rolling(20).mean().iloc[-1])
             sma_50 = float(close.rolling(50).mean().iloc[-1])
             sma_200 = float(close.rolling(200).mean().iloc[-1])
             adx_14, plus_di, minus_di = self._calcular_adx(high, low, close, 14)
 
-            # --- 2. MOMENTUM (RSI, MACD, Fuerza Relativa) ---
+            # --- 2. FAMILIA DE MOMENTUM (RSI, MACD y Fuerza Relativa 3M vs. SPY) ---
             rsi_14 = self._calcular_rsi(close, 14)
             ema_12 = close.ewm(span=12, adjust=False).mean()
             ema_26 = close.ewm(span=26, adjust=False).mean()
@@ -101,14 +195,14 @@ class TacticalTradeAdvisor:
             ret_3m = float(close.iloc[-1] / close.iloc[-63] - 1)
             rs_spy = ret_3m - ret_spy_3m
 
-            # --- 3. VOLATILIDAD (ATR y Bandas de Bollinger %B) ---
+            # --- 3. FAMILIA DE VOLATILIDAD (ATR y Bandas de Bollinger %B) ---
             atr_14 = self._calcular_atr(high, low, close, 14)
             std_20 = float(close.rolling(20).std().iloc[-1])
             bb_upper = sma_20 + 2 * std_20
             bb_lower = sma_20 - 2 * std_20
             bb_pct_b = (precio - bb_lower) / (bb_upper - bb_lower) if (bb_upper - bb_lower) > 0 else 0.5
 
-            # --- 4. FLUJO / VOLUMEN (Si se pasa volumen, calcula tendencia OBV; si no, usa presión de cierre) ---
+            # --- 4. FAMILIA DE FLUJO / VOLUMEN (OBV real o proxy de cierre en rango 20D) ---
             if precios_volume is not None and ticker in precios_volume.columns:
                 vol = precios_volume[ticker].reindex(close.index).fillna(0)
                 obv = (np.sign(close.diff()).fillna(0) * vol).cumsum()
@@ -122,7 +216,7 @@ class TacticalTradeAdvisor:
                 etiqueta_flujo = f"Fuerza Rango ({pos_rango:.0%})"
 
             # =================================================================
-            # VEREDICTO DE CONVENIENCIA (CUADRO 1)
+            # VEREDICTO JERÁRQUICO DE CONVENIENCIA DE COMPRA (CUADRO 1)
             # =================================================================
             if not mercado_alcista:
                 mensaje_compra = "NO CONVIENE: Mercado general (SPY) bajista (< SMA200)"
@@ -158,7 +252,7 @@ class TacticalTradeAdvisor:
             # =================================================================
             # EVALUACIÓN DE 6 ESTRATEGIAS DE ENTRADA (CUADRO 2)
             # =================================================================
-            # E1: Cruce de Medias Móviles (SMA 20 vs SMA 50)
+            # E1: Cruce de Medias Móviles de corto/mediano plazo (SMA 20 vs SMA 50)
             sma_20_prev = float(close.rolling(20).mean().iloc[-2])
             sma_50_prev = float(close.rolling(50).mean().iloc[-2])
             if sma_20_prev <= sma_50_prev and sma_20 > sma_50:
@@ -171,7 +265,7 @@ class TacticalTradeAdvisor:
                 e1_medias = "NO (SMA20 < SMA50)"
                 ok_1 = False
 
-            # E2: Ruptura de Canal Donchian 20D
+            # E2: Ruptura de Canal Donchian de 20 sesiones (máximo previo de 20 días)
             max_20d_prev = float(high.iloc[-21:-1].max())
             if precio > max_20d_prev:
                 e2_ruptura = "ENTRAR (Ruptura 20D)"
@@ -183,7 +277,7 @@ class TacticalTradeAdvisor:
                 e2_ruptura = "NO (En rango)"
                 ok_2 = False
 
-            # E3: Impulso MACD + Filtro RSI
+            # E3: Impulso MACD positivo con filtro anti-sobrecompra RSI (45 a 70)
             if macd_hist > 0 and 45 <= rsi_14 <= 70:
                 e3_macd = "ENTRAR (MACD+ / RSI OK)"
                 ok_3 = True
@@ -194,7 +288,7 @@ class TacticalTradeAdvisor:
                 e3_macd = "NO (Momentum débil)"
                 ok_3 = False
 
-            # E4: Pullback Sano a EMA 21 dentro de tendencia alcista (> SMA 50)
+            # E4: Retroceso (Pullback) saludable hacia la EMA 21 dentro de tendencia alcista
             dist_ema21 = (precio - ema_21) / ema_21
             if precio > sma_50 and -0.015 <= dist_ema21 <= 0.025 and rsi_14 < 65:
                 e4_pullback = "ENTRAR (Apoyo en EMA21)"
@@ -203,7 +297,7 @@ class TacticalTradeAdvisor:
                 e4_pullback = "NO (Sin apoyo EMA21)"
                 ok_4 = False
 
-            # E5: Fuerza Direccional ADX (ADX > 25 con compradores al mando +DI > -DI)
+            # E5: Fuerza Direccional ADX (>= 25 con dominio comprador +DI > -DI)
             if adx_14 >= 25 and plus_di > minus_di:
                 e5_adx = f"ENTRAR (Tend. Fuerte {adx_14:.0f})"
                 ok_5 = True
@@ -214,7 +308,7 @@ class TacticalTradeAdvisor:
                 e5_adx = f"NEUTRAL (ADX {adx_14:.0f})"
                 ok_5 = False
 
-            # E6: Expansión Bollinger + Flujo Positivo
+            # E6: Expansión en zona alta de Bandas de Bollinger (65%-100%) respaldada por flujo
             if 0.65 <= bb_pct_b <= 1.00 and flujo_positivo:
                 e6_bb = "ENTRAR (Banda Sup + Flujo)"
                 ok_6 = True
@@ -225,6 +319,7 @@ class TacticalTradeAdvisor:
                 e6_bb = "NO (Sin expansión)"
                 ok_6 = False
 
+            # Consolidar consenso de estrategias activas (0 a 6)
             total_ok = sum([ok_1, ok_2, ok_3, ok_4, ok_5, ok_6])
 
             if total_ok >= 4 and "SÍ CONVIENE" in mensaje_compra:
@@ -248,118 +343,39 @@ class TacticalTradeAdvisor:
 
         return pd.DataFrame(filas_indicadores), pd.DataFrame(filas_estrategias)
 
-    # def graficar_tablero_decision(
-    #         self,
-    #         cuadro_indicadores: pd.DataFrame,
-    #         cuadro_estrategias: pd.DataFrame,
-    #         pesos_modelo: pd.Series,
-    #         nombre_modelo: str,
-    #         output_dir: str = 'outputs'
-    # ):
-    #     """
-    #     Grafica la Confluencia Técnica (0 a 6 estrategias activas) frente al
-    #     Capital Sugerido ($ USD) asignado por un modelo de optimización específico,
-    #     guardando los resultados en 'outputs/tableros_decision/'.
-    #     """
-    #     carpeta_tableros = os.path.join(output_dir, 'tableros_decision')
-    #     os.makedirs(carpeta_tableros, exist_ok=True)
-    #
-    #     df_merge = pd.merge(
-    #         cuadro_indicadores[['Ticker', 'Veredicto_Compra']],
-    #         cuadro_estrategias[['Ticker', 'Consenso_Final']],
-    #         on='Ticker'
-    #     )
-    #
-    #     scores, capitales, colores, etiquetas = [], [], [], []
-    #
-    #     for _, fila in df_merge.iterrows():
-    #         ticker = fila['Ticker']
-    #         consenso = fila['Consenso_Final']
-    #
-    #         score = int(consenso.split('(')[1].split('/')[0])
-    #         cap_usd = float(pesos_modelo.get(ticker, 0.0)) * self.capital_total
-    #
-    #         if 'COMPRA FUERTE' in consenso:
-    #             color = '#2ca02c'
-    #         elif 'COMPRA MODERADA' in consenso:
-    #             color = '#ff7f0e'
-    #         else:
-    #             color = '#7f7f7f'
-    #
-    #         scores.append(score)
-    #         capitales.append(cap_usd)
-    #         colores.append(color)
-    #         etiquetas.append(f"{ticker} (${cap_usd:,.0f})")
-    #
-    #     fig, ax = plt.subplots(figsize=(10.5, 6))
-    #     tamanos = [max(140, (c / self.capital_total) * 2800) for c in capitales]
-    #
-    #     ax.scatter(scores, capitales, s=tamanos, c=colores, edgecolors='black', linewidths=1.2, alpha=0.82, zorder=4)
-    #     ax.axvline(2.5, color='#d62728', linestyle='--', linewidth=1.4,
-    #                label='Umbral Mínimo Entrada (≥ 3/6 Estrategias)')
-    #
-    #     for x, y, texto in zip(scores, capitales, etiquetas):
-    #         ax.annotate(
-    #             texto,
-    #             (x, y),
-    #             xytext=(0, 10),
-    #             textcoords='offset points',
-    #             ha='center',
-    #             fontsize=9,
-    #             fontweight='bold'
-    #         )
-    #
-    #     from matplotlib.lines import Line2D
-    #     leyenda_elementos = [
-    #         Line2D([0], [0], marker='o', color='w', label='Compra Fuerte (≥ 4/6 + Macro OK)', markerfacecolor='#2ca02c',
-    #                markeredgecolor='black', markersize=10),
-    #         Line2D([0], [0], marker='o', color='w', label='Compra Moderada (3/6)', markerfacecolor='#ff7f0e',
-    #                markeredgecolor='black', markersize=10),
-    #         Line2D([0], [0], marker='o', color='w', label='No Entrar (< 3/6 o Filtro Negativo)',
-    #                markerfacecolor='#7f7f7f', markeredgecolor='black', markersize=10),
-    #         Line2D([0], [0], color='#d62728', linestyle='--', linewidth=1.4, label='Umbral Entrada (3/6)')
-    #     ]
-    #
-    #     ax.set_xlim(-0.5, 6.6)
-    #     ax.set_xticks(range(0, 7))
-    #     ax.set_ylim(-self.capital_total * 0.04, max(max(capitales) * 1.22, self.capital_total * 0.15))
-    #     ax.yaxis.set_major_formatter('${x:,.0f}')
-    #     ax.set_xlabel('Confluencia Técnica (Estrategias Activas de 6)')
-    #     ax.set_ylabel('Capital Objetivo del Modelo ($ USD)')
-    #     ax.set_title(
-    #         f'Tablero Táctico de Decisión — Modelo: {nombre_modelo} (Capital Base: ${self.capital_total:,.0f})')
-    #     ax.legend(handles=leyenda_elementos, loc='upper left', fontsize=8.5)
-    #     ax.grid(alpha=0.3)
-    #
-    #     fig.tight_layout()
-    #     nombre_archivo = f"tablero_decision_{nombre_modelo.lower()}.png"
-    #     fig.savefig(os.path.join(carpeta_tableros, nombre_archivo), dpi=300)
-    #     plt.close(fig)
-
     def graficar_tablero_decision(
-            self,
-            cuadro_indicadores: pd.DataFrame,
-            cuadro_estrategias: pd.DataFrame,
-            pesos_modelo: pd.Series,
-            nombre_modelo: str,
-            output_dir: str = 'outputs'
-    ):
+        self,
+        cuadro_indicadores: pd.DataFrame,
+        cuadro_estrategias: pd.DataFrame,
+        pesos_modelo: pd.Series,
+        nombre_modelo: str,
+        output_dir: str = 'outputs'
+    ) -> None:
         """
-        Genera un tablero visual de 2 paneles por modelo de optimización:
-        - Izquierda: Score Técnico Integral (Indicadores + Estrategias, 0-10) vs. Capital ($).
-        - Derecha: Matriz de estado de los indicadores técnicos del Cuadro 1.
-        """
-        from matplotlib.colors import ListedColormap
-        from matplotlib.lines import Line2D
+        Genera un tablero visual ejecutivo de 2 paneles por modelo de optimización
+        en `outputs/tableros_decision/tablero_decision_<modelo>.png`:
+        - Panel Izquierdo: Gráfico de burbujas que cruza el Score Técnico Integral
+          (0 a 10, combinando salud de indicadores y estrategias) contra el Capital
+          Objetivo ($ USD) asignado por el optimizador.
+        - Panel Derecho: Matriz tipo semáforo (heatmap) con el estado individual de
+          los 8 indicadores técnicos principales por activo.
 
+        Args:
+            cuadro_indicadores (pd.DataFrame): Tabla 1 devuelta por `generar_cuadros_decision()`.
+            cuadro_estrategias (pd.DataFrame): Tabla 2 devuelta por `generar_cuadros_decision()`.
+            pesos_modelo (pd.Series): Ponderaciones del modelo evaluado.
+            nombre_modelo (str): Etiqueta del modelo (ej. 'Black_Litterman', 'Risk_Parity').
+            output_dir (str, optional): Directorio raíz de salida. Por defecto es 'outputs'.
+        """
         carpeta_tableros = os.path.join(output_dir, 'tableros_decision')
         os.makedirs(carpeta_tableros, exist_ok=True)
 
+        # Unir cuadros técnicos y asignar capital teórico según el peso del modelo
         df_merge = pd.merge(cuadro_indicadores, cuadro_estrategias, on='Ticker')
         df_merge['Capital_USD'] = df_merge['Ticker'].map(
             lambda t: float(pesos_modelo.get(t, 0.0)) * self.capital_total
         )
-        # Ordenar de mayor a menor capital asignado por el modelo
+        # Ordenar ascendentemente para que los activos con mayor capital queden arriba en el heatmap
         df_merge = df_merge.sort_values('Capital_USD', ascending=True).reset_index(drop=True)
 
         scores_integrales = []
@@ -367,7 +383,7 @@ class TacticalTradeAdvisor:
         matriz_textos = []
 
         for _, r in df_merge.iterrows():
-            # 1. Evaluar cada indicador del Cuadro 1 (1 = Favorable, 0 = Neutral, -1 = Desfavorable)
+            # 1. Codificar cada indicador técnico en semáforo: 1 (Verde), 0 (Amarillo), -1 (Rojo)
             est_sma50 = 1 if r['Precio'] > r['SMA_50'] else -1
             est_sma200 = 1 if r['Precio'] > r['SMA_200'] else -1
 
@@ -388,12 +404,14 @@ class TacticalTradeAdvisor:
             flujo_str = str(r['Flujo'])
             est_flujo = 1 if ('Acumulación' in flujo_str or any(f"{p}%" in flujo_str for p in range(60, 101))) else -1
 
-            # Estrategias activas del Cuadro 2 (0 a 6)
+            # Extraer número de estrategias activas del Cuadro 2 (0 a 6)
             est_ok = int(r['Consenso_Final'].split('(')[1].split('/')[0])
 
-            # Score Técnico Integral (0 a 10): 50% salud de indicadores + 50% consenso de estrategias
+            # 2. Calcular Score Técnico Integral (0 a 10): 50% indicadores + 50% estrategias
             puntos_ind = sum(
-                1 for e in [est_sma50, est_sma200, est_rsi, est_macd, est_adx, est_bb, est_rs, est_flujo] if e == 1)
+                1 for e in [est_sma50, est_sma200, est_rsi, est_macd, est_adx, est_bb, est_rs, est_flujo]
+                if e == 1
+            )
             score_10 = round((puntos_ind / 8.0) * 5.0 + (est_ok / 6.0) * 5.0, 1)
             scores_integrales.append(score_10)
 
@@ -462,7 +480,7 @@ class TacticalTradeAdvisor:
 
         # PANEL DERECHO: HEATMAP DE LOS 8 INDICADORES DEL CUADRO 1
         datos_hm = np.array(matriz_estados)
-        cmap_semaforo = ListedColormap(['#f4a582', '#fee08b', '#a6d96a'])  # Rojo suave (-1), Amarillo (0), Verde (+1)
+        cmap_semaforo = ListedColormap(['#f4a582', '#fee08b', '#a6d96a'])  # Rojo (-1), Amarillo (0), Verde (+1)
         ax2.imshow(datos_hm, cmap=cmap_semaforo, vmin=-1, vmax=1, aspect='auto')
 
         columnas_ind = ['>SMA50', '>SMA200', 'RSI', 'MACD', 'ADX', 'BB %B', 'RS SPY', 'Flujo']
@@ -478,7 +496,7 @@ class TacticalTradeAdvisor:
                     ha='center', va='center', color='black', fontsize=8.5, fontweight='bold'
                 )
 
-        # Cuadrícula limpia entre celdas del heatmap
+        # Líneas divisorias blancas entre celdas del heatmap
         ax2.set_xticks(np.arange(-0.5, len(columnas_ind), 1), minor=True)
         ax2.set_yticks(np.arange(-0.5, len(df_merge), 1), minor=True)
         ax2.grid(which='minor', color='white', linestyle='-', linewidth=2)

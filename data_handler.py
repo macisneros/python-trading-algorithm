@@ -1,9 +1,36 @@
+"""
+Módulo de Ingesta y Preprocesamiento de Datos Financieros (data_handler.py)
+--------------------------------------------------------------------------
+Gestiona la descarga de series históricas de precios y estados financieros desde
+Yahoo Finance, aplicando limpieza de datos faltantes y transformaciones de
+frecuencia (retornos diarios, retornos mensuales y partidas contables).
+"""
+
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
+
 class DataHandler:
+    """
+    Gestor centralizado de datos de mercado y fundamentales para el universo de inversión.
+
+    Responsabilidades:
+    - Descargar precios de cierre ajustados (dividendos y splits) de los activos y el benchmark.
+    - Calcular series limpias de retornos porcentuales diarios y mensuales (lazy loading).
+    - Extraer las partidas contables más recientes (Balance General, Estado de Resultados
+      y Capitalización Bursátil) para el análisis fundamental (Altman Z-Score).
+    """
+
     def __init__(self, tickers: list[str], benchmark: str, start_date: str):
+        """
+        Inicializa los parámetros de consulta e instancia contenedores vacíos en memoria.
+
+        Args:
+            tickers (list[str]): Lista de símbolos bursátiles del universo de inversión.
+            benchmark (str): Ticker del índice de referencia (ej. 'SPY').
+            start_date (str): Fecha de inicio del historial en formato 'YYYY-MM-DD'.
+        """
         self.tickers = tickers
         self.benchmark = benchmark
         self.start_date = start_date
@@ -11,7 +38,13 @@ class DataHandler:
         self.precio_benchmark = pd.Series(dtype=float)
 
     def descargar_datos(self) -> None:
+        """
+        Descarga precios de cierre ajustados desde Yahoo Finance y alinea el calendario
+        bursátil eliminando fechas con valores faltantes (NaN).
+        """
+        # Combinar universo de activos y benchmark en una sola consulta
         todos = self.tickers + [self.benchmark]
+
         raw = yf.download(
             todos,
             start=self.start_date,
@@ -19,28 +52,57 @@ class DataHandler:
             progress=False,
             threads=False  # <-- Evita el Segmentation Fault en macOS / Python 3.15
         )['Close']
+
+        # Eliminar filas con datos incompletos para garantizar matrices de covarianza válidas
         raw = raw.dropna()
+
+        # Separar los precios de las acciones del índice de referencia
         self.precios = raw[self.tickers]
         self.precio_benchmark = raw[self.benchmark]
 
     def obtener_retornos_diarios(self) -> tuple[pd.DataFrame, pd.Series]:
+        """
+        Calcula los retornos porcentuales diarios de los activos y del benchmark.
+        Si los precios aún no han sido descargados, ejecuta la descarga automáticamente.
+
+        Returns:
+            tuple[pd.DataFrame, pd.Series]:
+                - y_diario: Retornos diarios de cada activo del universo.
+                - bench_diario: Retornos diarios del índice de referencia.
+        """
         if self.precios.empty:
             self.descargar_datos()
+
+        # pct_change() calcula la variación diaria; dropna() descarta la primera fila (NaN)
         y_diario = self.precios.pct_change().dropna()
         bench_diario = self.precio_benchmark.pct_change().dropna()
         return y_diario, bench_diario
 
     def obtener_retornos_mensuales(self) -> pd.DataFrame:
+        """
+        Remuestrea los precios diarios al cierre de cada mes ('ME' = Month End)
+        y calcula los retornos porcentuales mensuales para la optimización de cartera.
+
+        Returns:
+            pd.DataFrame: Matriz de retornos mensuales limpios por activo.
+        """
         if self.precios.empty:
             self.descargar_datos()
+
         return self.precios.resample('ME').last().pct_change().dropna()
 
     def obtener_datos_fundamentales(self) -> pd.DataFrame:
         """
         Descarga las partidas contables más recientes (Balance General, Estado de Resultados
         y Market Cap) para calcular el Altman Z-Score de cada acción individual.
+
+        Returns:
+            pd.DataFrame: Tabla indexada por 'Ticker' con las variables financieras requeridas
+                (Working_Capital, Total_Assets, Retained_Earnings, EBIT, Market_Cap,
+                Total_Liabilities y Revenue).
         """
         registros = []
+
         for ticker in self.tickers:
             try:
                 tk = yf.Ticker(ticker)
@@ -48,19 +110,22 @@ class DataHandler:
                 inc = tk.income_stmt
                 mkt_cap = tk.fast_info.get('marketCap', np.nan)
 
+                # Omitir el activo si Yahoo Finance no dispone de estados financieros
                 if bs.empty or inc.empty:
                     continue
 
-                # Tomamos la columna más reciente (último reporte anual disponible)
+                # Seleccionar la primera columna, que corresponde al último reporte anual disponible
                 bs_rec = bs.iloc[:, 0]
                 inc_rec = inc.iloc[:, 0]
 
-                def _extraer(serie, posibles_claves):
+                def _extraer(serie: pd.Series, posibles_claves: list[str]) -> float:
+                    """Busca secuencialmente entre posibles nombres de cuentas contables."""
                     for clave in posibles_claves:
                         if clave in serie.index and pd.notna(serie[clave]):
                             return float(serie[clave])
                     return np.nan
 
+                # Extracción de partidas del Balance General y Estado de Resultados
                 activos_totales = _extraer(bs_rec, ['Total Assets'])
                 activos_corr = _extraer(bs_rec, ['Current Assets', 'Total Current Assets'])
                 pasivos_corr = _extraer(bs_rec, ['Current Liabilities', 'Total Current Liabilities'])
@@ -69,7 +134,7 @@ class DataHandler:
                 ebit = _extraer(inc_rec, ['EBIT', 'Operating Income'])
                 ventas = _extraer(inc_rec, ['Total Revenue', 'Operating Revenue'])
 
-                # Capital de trabajo = Activos Corrientes - Pasivos Corrientes
+                # Calcular Capital de Trabajo explícitamente si no viene reportado como partida directa
                 working_capital = (
                     _extraer(bs_rec, ['Working Capital'])
                     if pd.notna(_extraer(bs_rec, ['Working Capital']))

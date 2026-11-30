@@ -299,6 +299,10 @@ class PortfolioOptimizer:
         })
         tabla_pesos.to_excel(os.path.join(self.output_dir, 'pesos_modelos_estaticos.xlsx'))
 
+        # Crear subcarpeta 'optimizacion' dentro de self.output_dir
+        carpeta_opt = os.path.join(self.output_dir, 'optimizacion')
+        os.makedirs(carpeta_opt, exist_ok=True)
+
         # 1. Gráficas de dona para los 4 modelos de optimización
         modelos_dona = {
             'dona_max_sharpe.png': (w_sharpe, 'Cartera Óptima: Media-Varianza (Max Sharpe)'),
@@ -316,7 +320,7 @@ class PortfolioOptimizer:
                 cmap='tab20'
             )
             fig_pie = ax_pie.figure if hasattr(ax_pie, 'figure') else plt.gcf()
-            fig_pie.savefig(os.path.join(self.output_dir, archivo), dpi=300, bbox_inches='tight')
+            fig_pie.savefig(os.path.join(carpeta_opt, archivo), dpi=300, bbox_inches='tight')
             plt.close('all')
 
         # 2. Frontera eficiente clásica + los 4 modelos comparados en el mismo plano
@@ -364,7 +368,8 @@ class PortfolioOptimizer:
         ax.legend(loc='upper left', frameon=True)
         plt.title('Frontera Eficiente y Comparación de Modelos (Anualizado)')
         fig_frontier = ax.figure if hasattr(ax, 'figure') else plt.gcf()
-        fig_frontier.savefig(os.path.join(self.output_dir, 'frontera_eficiente.png'), dpi=300, bbox_inches='tight')
+        # AHORA (directo en la raíz outputs/):
+        fig_frontier.savefig(os.path.join(self.output_dir, 'frontera_eficiente.png'), dpi=300)
         plt.close('all')
 
         # 3. Reportes adicionales de Benninga Cap. 8 y Cap. 9

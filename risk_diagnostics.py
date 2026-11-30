@@ -22,23 +22,27 @@ class RiskDiagnostics:
         os.makedirs(self.output_dir, exist_ok=True)
 
     def analizar_volatilidad_movil(self, ticker: str = None, ventana: int = 22):
-        """Grafica la volatilidad móvil anualizada frente a la volatilidad incondicional."""
-        if ticker is None or ticker not in self.y_diario.columns:
-            ticker = self.y_diario.columns[0]
+        """Grafica la volatilidad móvil anualizada frente a la volatilidad incondicional para uno o todos los activos."""
+        carpeta_vol = os.path.join(self.output_dir, 'volatilidad')
+        os.makedirs(carpeta_vol, exist_ok=True)
 
-        vol_movil = self.y_diario[ticker].rolling(ventana).std() * np.sqrt(252)
-        vol_total = self.y_diario[ticker].std() * np.sqrt(252)
+        # Si se pasa un ticker válido se grafica solo ese; si es None, se grafican todos
+        tickers_a_graficar = [ticker] if (ticker and ticker in self.y_diario.columns) else self.y_diario.columns
 
-        plt.figure(figsize=(10, 4))
-        plt.plot(vol_movil, label=f'Volatilidad Móvil ({ventana}d)', color='#1f77b4')
-        plt.axhline(vol_total, color='#d62728', linestyle='--', label=f'Volatilidad Promedio ({vol_total:.1%})')
-        plt.title(f'Regímenes de Volatilidad - {ticker}')
-        plt.ylabel('Volatilidad Anualizada')
-        plt.legend()
-        plt.grid(alpha=0.3)
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.output_dir, f'volatilidad_movil_{ticker}.png'), dpi=300)
-        plt.close()
+        for activo in tickers_a_graficar:
+            vol_movil = self.y_diario[activo].rolling(ventana).std() * np.sqrt(252)
+            vol_total = self.y_diario[activo].std() * np.sqrt(252)
+
+            plt.figure(figsize=(10, 4))
+            plt.plot(vol_movil, label=f'Volatilidad Móvil ({ventana}d)', color='#1f77b4')
+            plt.axhline(vol_total, color='#d62728', linestyle='--', label=f'Volatilidad Promedio ({vol_total:.1%})')
+            plt.title(f'Regímenes de Volatilidad - {activo}')
+            plt.ylabel('Volatilidad Anualizada')
+            plt.legend()
+            plt.grid(alpha=0.3)
+            plt.tight_layout()
+            plt.savefig(os.path.join(carpeta_vol, f'volatilidad_movil_{activo}.png'), dpi=300)
+            plt.close()
 
     def graficar_correlaciones_y_clusters(self):
         """Genera mapa de calor triangular y dendrograma jerárquico de activos."""
@@ -264,3 +268,331 @@ class RiskDiagnostics:
             fig.show()
 
         return df_graph
+
+    def exportar_estadisticas_descriptivas(self) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Calcula y exporta a Excel la media, desviación estándar, cuartiles (25%, 50%, 75%)
+        y percentiles extremos (5%, 95%) de los retornos diarios y mensuales de todos los activos.
+        """
+        percentiles = [0.05, 0.25, 0.50, 0.75, 0.95]
+
+        # Resumen diario + columnas anualizadas (espacio mu-sigma)
+        desc_diario = self.y_diario.describe(percentiles=percentiles).T
+        desc_diario['Retorno_Anualizado'] = self.y_diario.mean() * 252
+        desc_diario['Volatilidad_Anualizada'] = self.y_diario.std() * np.sqrt(252)
+
+        # Resumen mensual + columnas anualizadas
+        desc_mensual = self.y_mensual.describe(percentiles=percentiles).T
+        desc_mensual['Retorno_Anualizado'] = self.y_mensual.mean() * 12
+        desc_mensual['Volatilidad_Anualizada'] = self.y_mensual.std() * np.sqrt(12)
+
+        # Renombrar columnas al español para mayor claridad en Excel
+        nombres_cols = {
+            'count': 'Observaciones',
+            'mean': 'Media',
+            'std': 'Desv_Estandar',
+            'min': 'Minimo_Peor_Caida',
+            '5%': 'Percentil_5%_(VaR_95)',
+            '25%': 'Cuartil_1_(25%)',
+            '50%': 'Mediana_Q2_(50%)',
+            '75%': 'Cuartil_3_(75%)',
+            '95%': 'Percentil_95%',
+            'max': 'Maximo_Mejor_Subida'
+        }
+        desc_diario = desc_diario.rename(columns=nombres_cols)
+        desc_mensual = desc_mensual.rename(columns=nombres_cols)
+
+        if self.output_dir:
+            ruta_excel = os.path.join(self.output_dir, 'estadisticas_descriptivas.xlsx')
+            with pd.ExcelWriter(ruta_excel, engine='openpyxl') as writer:
+                desc_diario.round(4).to_excel(writer, sheet_name='Retornos_Diarios')
+                desc_mensual.round(4).to_excel(writer, sheet_name='Retornos_Mensuales')
+
+        return desc_diario, desc_mensual
+
+    def graficar_histogramas_retornos(self):
+        """
+        Genera el histograma de frecuencias de retornos mensuales para cada activo
+        con líneas de Media, Mediana (Q2) y Percentil 5% (VaR 95%) en 'outputs/distribuciones/'.
+        """
+        carpeta_dist = os.path.join(self.output_dir, 'distribuciones')
+        os.makedirs(carpeta_dist, exist_ok=True)
+
+        for activo in self.y_mensual.columns:
+            serie = self.y_mensual[activo].dropna() * 100  # Retornos en porcentaje (%)
+            media = float(serie.mean())
+            mediana = float(serie.median())
+            var_95 = float(np.percentile(serie, 5))
+
+            fig, ax = plt.subplots(figsize=(8, 4))
+            ax.hist(serie, bins='auto', color='#2ca02c', edgecolor='black', alpha=0.65)
+            ax.axvline(media, color='#1f77b4', linestyle='-', linewidth=1.8, label=f'Media: {media:.2f}%')
+            ax.axvline(mediana, color='orange', linestyle='--', linewidth=1.8, label=f'Mediana (Q2): {mediana:.2f}%')
+            ax.axvline(var_95, color='#d62728', linestyle=':', linewidth=2.0,
+                       label=f'Percentil 5% (VaR 95%): {var_95:.2f}%')
+
+            ax.set_title(f'Histograma de Retornos Mensuales - {activo}')
+            ax.set_xlabel('Retorno Mensual (%)')
+            ax.set_ylabel('Frecuencia (Meses)')
+            ax.legend(loc='upper right')
+            ax.grid(alpha=0.3)
+            fig.tight_layout()
+            fig.savefig(os.path.join(carpeta_dist, f'histograma_{activo}.png'), dpi=300)
+            plt.close(fig)
+
+    def graficar_altman_zscore(self, df_zscore: pd.DataFrame):
+        """
+        Grafica el Altman Z-Score de todos los activos en barras horizontales,
+        coloreadas según los umbrales de solvencia (Zona Segura, Gris y de Peligro).
+        """
+        df_plot = df_zscore.dropna(subset=['Altman_Z_Score']).sort_values('Altman_Z_Score', ascending=True)
+        valores = df_plot['Altman_Z_Score']
+        tickers = df_plot.index
+
+        colores = [
+            '#d62728' if z < 1.81 else ('#ff7f0e' if z <= 2.99 else '#2ca02c')
+            for z in valores
+        ]
+
+        fig, ax = plt.subplots(figsize=(10, 5.5))
+        barras = ax.barh(tickers, valores, color=colores, edgecolor='black', alpha=0.82)
+
+        ax.axvline(1.81, color='#d62728', linestyle='--', linewidth=1.6, label='Umbral Peligro (Z = 1.81)')
+        ax.axvline(2.99, color='#2ca02c', linestyle='--', linewidth=1.6, label='Umbral Zona Segura (Z = 2.99)')
+
+        # Etiquetas numéricas limpian el eje y muestran el valor exacto al final de cada barra
+        ax.bar_label(barras, fmt='%.2f', padding=5, fontsize=9, fontweight='bold')
+
+        ax.set_xlim(0, max(valores) * 1.15)
+        ax.set_title('Diagnóstico Fundamental de Solvencia: Altman Z-Score')
+        ax.set_xlabel('Altman Z-Score')
+        ax.set_ylabel('Activos')
+        ax.legend(loc='lower right')
+        ax.grid(axis='x', alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'altman_zscore_solvencia.png'), dpi=300)
+        plt.close(fig)
+
+    # def graficar_incertidumbre_y_no_normalidad(self, df_incertidumbre: pd.DataFrame):
+    #     """
+    #     Genera un panel doble a partir de la tabla de incertidumbre de estimación:
+    #     1. Izquierda: Retorno Anual con barras de Error Estándar de la Media (±1 SE).
+    #     2. Derecha: Mapa de Asimetría (Skew) vs. Curtosis en Exceso respecto a la Normal (0,0).
+    #     """
+    #     carpeta_dist = os.path.join(self.output_dir, 'distribuciones')
+    #     os.makedirs(carpeta_dist, exist_ok=True)
+    #
+    #     df_plot = df_incertidumbre.copy()
+    #     if 'Ticker' in df_plot.columns:
+    #         df_plot = df_plot.set_index('Ticker')
+    #
+    #     df_ord = df_plot.sort_values('Retorno_Anual (%)', ascending=True)
+    #
+    #     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
+    #
+    #     # --- PANEL 1: FOREST PLOT DE RETORNO ANUAL ± ERROR ESTÁNDAR ---
+    #     y_pos = np.arange(len(df_ord))
+    #     ax1.errorbar(
+    #         df_ord['Retorno_Anual (%)'],
+    #         y_pos,
+    #         xerr=df_ord['Error_Estandar_Media (%)'],
+    #         fmt='o',
+    #         color='#1f77b4',
+    #         ecolor='#7f7f7f',
+    #         elinewidth=2,
+    #         capsize=4,
+    #         markersize=7,
+    #         label='Retorno Anual ± 1 Error Estándar'
+    #     )
+    #     ax1.axvline(0, color='#d62728', linestyle='--', linewidth=1.2, alpha=0.8,
+    #                 label='Retorno 0% (Zona de Incertidumbre)')
+    #     ax1.set_yticks(y_pos)
+    #     ax1.set_yticklabels(df_ord.index, fontweight='bold')
+    #     ax1.set_xlabel('Retorno Anual Esperado (%)')
+    #     ax1.set_title('Incertidumbre de Estimación (Media ± Error Estándar)')
+    #     ax1.legend(loc='lower right', fontsize=8.5)
+    #     ax1.grid(alpha=0.3)
+    #
+    #     # --- PANEL 2: MAPA DE NO-NORMALIDAD (SKEW VS. EXCESO DE CURTOSIS) ---
+    #     ax2.scatter(
+    #         df_plot['Asimetria (Skew)'],
+    #         df_plot['Curtosis (Exceso)'],
+    #         s=95,
+    #         color='#ff7f0e',
+    #         edgecolor='black',
+    #         alpha=0.85,
+    #         zorder=3
+    #     )
+    #
+    #     # Líneas de referencia de distribución Normal (Skew = 0, Exceso Curtosis = 0)
+    #     ax2.axvline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
+    #     ax2.axhline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
+    #     ax2.axhline(3, color='#d62728', linestyle=':', linewidth=1.2, alpha=0.7,
+    #                 label='Alerta Colas Pesadas (Curtosis > 3)')
+    #
+    #     for ticker, fila in df_plot.iterrows():
+    #         ax2.annotate(
+    #             ticker,
+    #             (fila['Asimetria (Skew)'], fila['Curtosis (Exceso)']),
+    #             xytext=(6, 4),
+    #             textcoords='offset points',
+    #             fontsize=9,
+    #             fontweight='bold'
+    #         )
+    #
+    #     ax2.set_xlabel('Asimetría / Skew (< 0 Caídas Bruscas | > 0 Rebotes Explosivos)')
+    #     ax2.set_ylabel('Curtosis en Exceso (> 0 Colas Pesadas)')
+    #     ax2.set_title('Diagnóstico de No-Normalidad (Desviación vs. Campana de Gauss)')
+    #     ax2.legend(loc='upper left', fontsize=8.5)
+    #     ax2.grid(alpha=0.3)
+    #
+    #     fig.tight_layout()
+    #     fig.savefig(os.path.join(carpeta_dist, 'incertidumbre_y_no_normalidad.png'), dpi=300)
+    #     plt.close(fig)
+
+    def graficar_incertidumbre_y_no_normalidad(self, df_incertidumbre: pd.DataFrame):
+        """
+        Genera un panel doble a partir de la tabla de incertidumbre de estimación
+        y lo guarda directamente en 'outputs/incertidumbre_y_no_normalidad.png':
+        1. Izquierda: Retorno Anual con barras de Error Estándar de la Media (±1 SE).
+        2. Derecha: Mapa de Asimetría (Skew) vs. Curtosis en Exceso respecto a la Normal (0,0).
+        """
+        df_plot = df_incertidumbre.copy()
+        if 'Ticker' in df_plot.columns:
+            df_plot = df_plot.set_index('Ticker')
+
+        df_ord = df_plot.sort_values('Retorno_Anual (%)', ascending=True)
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
+
+        # --- PANEL 1: FOREST PLOT DE RETORNO ANUAL ± ERROR ESTÁNDAR ---
+        y_pos = np.arange(len(df_ord))
+        ax1.errorbar(
+            df_ord['Retorno_Anual (%)'],
+            y_pos,
+            xerr=df_ord['Error_Estandar_Media (%)'],
+            fmt='o',
+            color='#1f77b4',
+            ecolor='#7f7f7f',
+            elinewidth=2,
+            capsize=4,
+            markersize=7,
+            label='Retorno Anual ± 1 Error Estándar'
+        )
+        ax1.axvline(0, color='#d62728', linestyle='--', linewidth=1.2, alpha=0.8,
+                    label='Retorno 0% (Zona de Incertidumbre)')
+        ax1.set_yticks(y_pos)
+        ax1.set_yticklabels(df_ord.index, fontweight='bold')
+        ax1.set_xlabel('Retorno Anual Esperado (%)')
+        ax1.set_title('Incertidumbre de Estimación (Media ± Error Estándar)')
+        ax1.legend(loc='lower right', fontsize=8.5)
+        ax1.grid(alpha=0.3)
+
+        # --- PANEL 2: MAPA DE NO-NORMALIDAD (SKEW VS. EXCESO DE CURTOSIS) ---
+        ax2.scatter(
+            df_plot['Asimetria (Skew)'],
+            df_plot['Curtosis (Exceso)'],
+            s=95,
+            color='#ff7f0e',
+            edgecolor='black',
+            alpha=0.85,
+            zorder=3
+        )
+
+        ax2.axvline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
+        ax2.axhline(0, color='black', linestyle='--', linewidth=1, alpha=0.6)
+        ax2.axhline(3, color='#d62728', linestyle=':', linewidth=1.2, alpha=0.7,
+                    label='Alerta Colas Pesadas (Curtosis > 3)')
+
+        for ticker, fila in df_plot.iterrows():
+            ax2.annotate(
+                ticker,
+                (fila['Asimetria (Skew)'], fila['Curtosis (Exceso)']),
+                xytext=(6, 4),
+                textcoords='offset points',
+                fontsize=9,
+                fontweight='bold'
+            )
+
+        ax2.set_xlabel('Asimetría / Skew (< 0 Caídas Bruscas | > 0 Rebotes Explosivos)')
+        ax2.set_ylabel('Curtosis en Exceso (> 0 Colas Pesadas)')
+        ax2.set_title('Diagnóstico de No-Normalidad (Desviación vs. Campana de Gauss)')
+        ax2.legend(loc='upper left', fontsize=8.5)
+        ax2.grid(alpha=0.3)
+
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'incertidumbre_y_no_normalidad.png'), dpi=300)
+        plt.close(fig)
+
+    def graficar_beta_y_r2(self, df_reg: pd.DataFrame):
+        """
+        Grafica en un panel doble el Beta contra SPY (izquierda) y la descomposición
+        de varianza entre Riesgo Sistemático (R²) e Idiosincrático (1 - R²) (derecha).
+        """
+        df_plot = df_reg.sort_values('Beta', ascending=True)
+        tickers = df_plot.index
+        betas = df_plot['Beta']
+        r2 = df_plot['Riesgo_Sistematico_R2 (%)']
+        idio = df_plot['Riesgo_Idiosincratico (%)']
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6), sharey=True)
+
+        # --- PANEL 1: BETA CONTRA SPY ---
+        barras_beta = ax1.barh(tickers, betas, color='#1f77b4', edgecolor='black', alpha=0.82)
+        ax1.axvline(1.0, color='#d62728', linestyle='--', linewidth=1.6, label='Mercado (SPY = 1.0)')
+        ax1.bar_label(barras_beta, fmt='%.2f', padding=4, fontsize=9, fontweight='bold')
+        ax1.set_xlim(0, max(betas) * 1.18)
+        ax1.set_xlabel('Sensibilidad Direccional (Beta vs. SPY)')
+        ax1.set_title('Riesgo Sistemático (Beta)')
+        ax1.legend(loc='lower right')
+        ax1.grid(axis='x', alpha=0.3)
+
+        # --- PANEL 2: DESCOMPOSICIÓN R² VS. RIESGO IDIOSINCRÁTICO ---
+        ax2.barh(tickers, r2, color='#2ca02c', edgecolor='black', alpha=0.82, label='Varianza Explicada por SPY (R²)')
+        ax2.barh(tickers, idio, left=r2, color='#d3d3d3', edgecolor='black', alpha=0.82,
+                 label='Riesgo Propio / Empresa (1 - R²)')
+
+        for i, (val_r2, val_idio) in enumerate(zip(r2, idio)):
+            if val_r2 >= 12:
+                ax2.text(val_r2 / 2, i, f'{val_r2:.1f}%', va='center', ha='center', fontsize=8.5, fontweight='bold',
+                         color='white')
+            if val_idio >= 12:
+                ax2.text(val_r2 + val_idio / 2, i, f'{val_idio:.1f}%', va='center', ha='center', fontsize=8.5,
+                         fontweight='bold', color='black')
+
+        ax2.set_xlim(0, 100)
+        ax2.set_xlabel('Porcentaje de Varianza Total (%)')
+        ax2.set_title('Descomposición de Varianza: Mercado vs. Empresa')
+        ax2.legend(loc='lower right')
+        ax2.grid(axis='x', alpha=0.3)
+
+        fig.suptitle('Diagnóstico de Riesgo Sistemático (Beta vs. R² contra SPY)', fontsize=13, fontweight='bold')
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'diagnostico_beta_r2.png'), dpi=300)
+        plt.close(fig)
+
+    def graficar_mejora_portafolio(self, df_mejora: pd.DataFrame):
+        """
+        Grafica el exceso de retorno sobre el umbral requerido (Portfolio Improvement Rule).
+        Valores > 0 (verde) mejoran el Ratio de Sharpe de la cartera base.
+        """
+        df_plot = df_mejora.sort_values('Exceso_Sobre_Umbral (%)', ascending=True)
+        tickers = df_plot.index
+        spreads = df_plot['Exceso_Sobre_Umbral (%)']
+        colores = ['#2ca02c' if s > 0 else '#d62728' for s in spreads]
+
+        fig, ax = plt.subplots(figsize=(9.5, 5))
+        barras = ax.barh(tickers, spreads, color=colores, edgecolor='black', alpha=0.82)
+        ax.axvline(0, color='black', linestyle='-', linewidth=1.2)
+
+        ax.bar_label(barras, fmt='%+.2f%%', padding=5, fontsize=9.5, fontweight='bold')
+        margen = max(abs(spreads.min()), abs(spreads.max())) * 0.22
+        ax.set_xlim(min(0, spreads.min()) - margen, max(0, spreads.max()) + margen)
+
+        ax.set_title('Portfolio Improvement Rule: Exceso sobre Retorno Requerido (Δ Sharpe)')
+        ax.set_xlabel('Exceso sobre Umbral CAPM vs. Cartera Base (%)')
+        ax.set_ylabel('Candidatos Externos')
+        ax.grid(axis='x', alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'portfolio_improvement_rule.png'), dpi=300)
+        plt.close(fig)

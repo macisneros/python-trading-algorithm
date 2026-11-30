@@ -6,6 +6,7 @@ import seaborn as sns
 import riskfolio as rp
 import yfinance as yf
 from scipy import stats
+import plotly.express as px
 
 
 class RiskDiagnostics:
@@ -230,3 +231,36 @@ class RiskDiagnostics:
         resultado = df[columnas_reporte].round(3)
         resultado.to_excel(os.path.join(self.output_dir, 'diagnostico_altman_zscore.xlsx'))
         return resultado
+
+    def graficar_riesgo_retorno(self, abrir_navegador: bool = True) -> pd.DataFrame:
+        """
+        Calcula el retorno y volatilidad anualizados de cada activo,
+        guarda el mapa interactivo en HTML y opcionalmente lo abre en el navegador.
+        """
+        df_graph = pd.DataFrame({
+            'Retorno Anual (%)': self.y_diario.mean() * 252 * 100,
+            'Volatilidad Anual (%)': self.y_diario.std() * np.sqrt(252) * 100
+        })
+
+        fig = px.scatter(
+            df_graph,
+            x='Volatilidad Anual (%)',
+            y='Retorno Anual (%)',
+            symbol=df_graph.index,
+            text=df_graph.index,
+            color=df_graph.index,
+            title='Mapa de Rentabilidad vs. Riesgo Anualizado'
+        )
+        fig.update_traces(textposition='top center', marker=dict(size=12))
+        fig.update_layout(
+            template='plotly_white',
+            showlegend=True
+        )
+
+        if self.output_dir:
+            fig.write_html(os.path.join(self.output_dir, 'riesgo_retorno.html'))
+
+        if abrir_navegador:
+            fig.show()
+
+        return df_graph

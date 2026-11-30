@@ -112,6 +112,10 @@ def main():
     print("\n7. Diagnóstico Fundamental - Altman Z-Score:")
     print(df_zscore[['Altman_Z_Score', 'Clasificacion_Solvencia']])
 
+    print("\n8. Dibujar grafica Retorno-Riesgo")
+    diagnostics = RiskDiagnostics(y_diario=y_diario, y_mensual=y_mensual, output_dir=config.OUTPUT_DIR)
+    diagnostics.graficar_riesgo_retorno()
+
     print(f"\nProceso completado con éxito. Entregables guardados en: '{config.OUTPUT_DIR}/'")
 
 if __name__ == "__main__":

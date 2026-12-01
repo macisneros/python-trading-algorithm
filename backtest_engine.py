@@ -48,6 +48,7 @@ class BacktestEngine:
         self.optimizer = optimizer
         self.costo_bps = costo_bps
         self.tickers = list(y_diario.columns)
+        self.resumen_costos: dict[str, dict] = {}
 
     def ejecutar_backtest(
             self,
@@ -83,6 +84,10 @@ class BacktestEngine:
         fechas_eval = self.y_diario.loc[fechas_reb[0]:].index
         retornos_port = []
 
+        turnover_acumulado = 0.0
+        costo_acumulado = 0.0
+        num_rebalanceos = 0
+
         # 3. Mapear cada fecha mensual de rebalanceo al primer día hábil bursátil de ese mes
         primeros_dias_reb = set()
         for f_reb in fechas_reb:
@@ -109,9 +114,13 @@ class BacktestEngine:
                     w_nuevo = pesos_actuales
 
                 # Calcular rotación de cartera (turnover) y descontar costos de transacción
-                turnover = np.sum(np.abs(w_nuevo - pesos_actuales))
+                turnover = float(np.sum(np.abs(w_nuevo - pesos_actuales)))
                 costo = turnover * (self.costo_bps / 10000.0)
                 pesos_actuales = w_nuevo
+
+                turnover_acumulado += turnover
+                costo_acumulado += costo
+                num_rebalanceos += 1
             else:
                 costo = 0.0
 
@@ -122,6 +131,13 @@ class BacktestEngine:
             # Actualizar ponderaciones al cierre por deriva natural del mercado (drift diario)
             pesos_actuales = pesos_actuales * (1.0 + self.y_diario.loc[fecha].values)
             pesos_actuales /= np.sum(pesos_actuales)
+
+        self.resumen_costos[modelo] = {
+            "Rebalanceos": num_rebalanceos,
+            "Turnover Total (%)": round(turnover_acumulado * 100.0, 2),
+            "Costo Transacción Acum. (%)": round(costo_acumulado * 100.0, 4),
+            "Bps Aplicados": self.costo_bps,
+        }
 
         return pd.Series(retornos_port, index=fechas_eval, name=modelo)
 
@@ -149,24 +165,64 @@ class BacktestEngine:
         max_permitido = max(12, len(self.y_mensual) - 6)
         return min(ventana_auto, max_permitido)
 
-    def calcular_equal_weight(self, ventana_meses: int | None = None) -> pd.Series:
+    def calcular_equal_weight(
+        self,
+        freq_meses: int = 3,
+        ventana_meses: int | None = None
+    ) -> pd.Series:
         """
-        Calcula la serie de retornos diarios de un portafolio pasivo equiponderado (1/N)
+        Calcula la serie de retornos diarios de un portafolio equiponderado (1/N)
+        con deriva diaria y rebalanceo periódico neto de costos de transacción,
         alineado exactamente con la misma fecha de inicio que `ejecutar_backtest`.
 
         Args:
+            freq_meses (int): Frecuencia de rebalanceo en meses (por defecto 3).
             ventana_meses (int | None): Ventana de alineación inicial; None usa el cálculo automático.
 
         Returns:
-            pd.Series: Serie temporal de retornos diarios del benchmark interno Equal Weight.
+            pd.Series: Serie temporal de retornos diarios netos del benchmark interno Equal Weight.
         """
-        # Usar exactamente la misma ventana resuelta para garantizar igualdad de fechas Out-of-Sample
         ventana_meses = self._resolver_ventana(ventana_meses)
-        fechas_reb = self.y_mensual.index[ventana_meses:]
+        fechas_reb = self.y_mensual.index[ventana_meses::freq_meses]
         fechas_eval = self.y_diario.loc[fechas_reb[0]:].index
 
-        # Ponderación constante 1/N para todos los activos
-        w_ew = np.array([1.0 / len(self.tickers)] * len(self.tickers))
-        ret_ew = (self.y_diario.loc[fechas_eval] * w_ew).sum(axis=1)
-        ret_ew.name = 'Equal_Weight'
-        return ret_ew
+        w_objetivo = np.array([1.0 / len(self.tickers)] * len(self.tickers))
+        pesos_actuales = w_objetivo.copy()
+        retornos_ew = []
+
+        turnover_acumulado = 0.0
+        costo_acumulado = 0.0
+        num_rebalanceos = 0
+
+        primeros_dias_reb = set()
+        for f_reb in fechas_reb:
+            dias_mes = self.y_diario[self.y_diario.index.to_period('M') == f_reb.to_period('M')].index
+            if len(dias_mes) > 0:
+                primeros_dias_reb.add(dias_mes[0])
+
+        for fecha in fechas_eval:
+            if fecha in primeros_dias_reb:
+                turnover = float(np.sum(np.abs(w_objetivo - pesos_actuales)))
+                costo = turnover * (self.costo_bps / 10000.0)
+                pesos_actuales = w_objetivo.copy()
+
+                turnover_acumulado += turnover
+                costo_acumulado += costo
+                num_rebalanceos += 1
+            else:
+                costo = 0.0
+
+            ret_dia = np.dot(self.y_diario.loc[fecha].values, pesos_actuales) - costo
+            retornos_ew.append(ret_dia)
+
+            pesos_actuales = pesos_actuales * (1.0 + self.y_diario.loc[fecha].values)
+            pesos_actuales /= np.sum(pesos_actuales)
+
+        self.resumen_costos["Equal Weight"] = {
+            "Rebalanceos": num_rebalanceos,
+            "Turnover Total (%)": round(turnover_acumulado * 100.0, 2),
+            "Costo Transacción Acum. (%)": round(costo_acumulado * 100.0, 4),
+            "Bps Aplicados": self.costo_bps,
+        }
+
+        return pd.Series(retornos_ew, index=fechas_eval, name='Equal_Weight')

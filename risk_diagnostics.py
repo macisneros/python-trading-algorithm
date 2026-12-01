@@ -322,7 +322,7 @@ class RiskDiagnostics:
         resultado.to_excel(os.path.join(self.output_dir, 'diagnostico_altman_zscore.xlsx'))
         return resultado
 
-    def graficar_riesgo_retorno(self, abrir_navegador: bool = True) -> pd.DataFrame:
+    def graficar_riesgo_retorno(self) -> pd.DataFrame:
         """
         Genera un gráfico interactivo en Plotly (Volatilidad Anual vs. Retorno Anual)
         para visualizar la ubicación individual de los activos en el plano media-varianza.
@@ -353,9 +353,6 @@ class RiskDiagnostics:
 
         if self.output_dir:
             fig.write_html(os.path.join(self.output_dir, 'riesgo_retorno.html'))
-
-        if abrir_navegador:
-            fig.show()
 
         return df_graph
 

@@ -148,24 +148,16 @@ class PortfolioOptimizer:
         Q: pd.DataFrame,
         datos_ventana: pd.DataFrame = None
     ) -> pd.Series:
-        """
-        Calcula pesos óptimos Bayesianos combinando el equilibrio de mercado (prior 1/N)
-        con las opiniones subjetivas del gestor (matrices P y Q), anclando el parámetro
-        de aversión al riesgo (delta) a la prima de riesgo estructural (EMRP).
-
-        Args:
-            P (pd.DataFrame): Matriz K x N de selección de activos para cada opinión.
-            Q (pd.DataFrame): Vector K x 1 con los retornos esperados mensuales de las opiniones.
-            datos_ventana (pd.DataFrame, optional): Subconjunto de datos históricos.
-
-        Returns:
-            pd.Series: Ponderaciones posteriores óptimas indexadas por ticker.
-        """
         df = self.y_mensual if datos_ventana is None else datos_ventana
+        n = df.shape[1]
+
+        # Si no hay views activos, retornar equilibrio de mercado (1/N)
+        if P is None or Q is None or P.empty or Q.empty:
+            return pd.Series([1.0 / n] * n, index=df.columns, name='weights')
+
         port = self._crear_portafolio_base(df, permitir_cortos=False)
 
         # Definir pesos de equilibrio referenciales equiponderados (1/N)
-        n = df.shape[1]
         w_eq = pd.DataFrame([1.0 / n] * n, index=df.columns, columns=['Weights'])
 
         # Calibrar aversión al riesgo estructural: delta = EMRP / Varianza_Equilibrio
@@ -174,7 +166,6 @@ class PortfolioOptimizer:
         var_eq = float(w_vec.T @ cov_matrix @ w_vec)
         delta_estructural = self.emrp_mensual / var_eq if var_eq > 0 else 2.5
 
-        # Suprimir mensajes internos de consola de Riskfolio durante el cálculo Bayesiano
         with contextlib.redirect_stdout(io.StringIO()):
             port.blacklitterman_stats(
                 P=P,
@@ -185,7 +176,6 @@ class PortfolioOptimizer:
                 eq=True
             )
 
-        # Maximizar Ratio de Sharpe usando los retornos y covarianza posteriores (hist=False)
         w = port.optimization(model='BL', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=False)
         return w['weights']
 

@@ -10,4 +10,3 @@ openpyxl
 streamlit
 watchdog
 fpdf2
-kaleido

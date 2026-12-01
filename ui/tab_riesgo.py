@@ -299,29 +299,39 @@ class TabRiesgoView:
             with col_corr:
                 st.plotly_chart(fig_corr, width="stretch")
 
-        # 5. Distribución de Retornos (Mensual y Diaria lado a lado) y Data Estadística por Activo
+        # 5. Distribución de Retornos (Campana Gaussiana) y Data Estadística por Activo
         with st.expander("📊 Distribución de Retornos (Campana Gaussiana) y Data Estadística por Activo", expanded=True):
-            activo_dist = st.selectbox(
-                "Selecciona un activo para inspeccionar su distribución y estadísticas:",
-                options=self.tickers_sel,
-                index=0,
-                key="selector_activo_histograma",
+            col_sel_act, col_sel_freq = st.columns([0.6, 0.4])
+            with col_sel_act:
+                activo_dist = st.selectbox(
+                    "Selecciona un activo para inspeccionar su distribución y estadísticas:",
+                    options=self.tickers_sel,
+                    key="sel_activo_gauss",
+                )
+            with col_sel_freq:
+                frecuencia_dist = st.selectbox(
+                    "Frecuencia de retornos:",
+                    options=["Mensual", "Diario"],
+                    key="sel_freq_gauss",
+                )
+
+            fig_mensual, fig_diaria, tabla_detalle = self._construir_histogramas_y_estadisticas_activo(activo_dist)
+            es_mensual = frecuencia_dist == "Mensual"
+            fig_seleccionada = fig_mensual if es_mensual else fig_diaria
+            col_tabla = "Retornos Mensuales" if es_mensual else "Retornos Diarios"
+
+            st.plotly_chart(fig_seleccionada, width="stretch")
+            st.markdown(f"**Resumen Estadístico ({col_tabla}) — {activo_dist}**")
+            st.dataframe(
+                tabla_detalle[["Métrica Estadística", col_tabla]],
+                width="stretch",
+                hide_index=True,
             )
-            fig_hist_m, fig_hist_d, tabla_detalle = self._construir_histogramas_y_estadisticas_activo(activo_dist)
 
-            col_hist_m, col_hist_d = st.columns(2)
-            with col_hist_m:
-                st.plotly_chart(fig_hist_m, width="stretch")
-            with col_hist_d:
-                st.plotly_chart(fig_hist_d, width="stretch")
-
-            st.markdown(f"**Resumen Estadístico — {activo_dist}**")
-            st.dataframe(tabla_detalle, hide_index=True, width="stretch")
-
-        # 6. Diagnóstico de Riesgo Sistemático (Beta vs. R² contra SPY)
+        # 6. Diagnóstico de Riesgo Sistemático (Beta vs. R²)
         archivos_betas = [
             f for f in archivos_png
-            if any(k in os.path.basename(f).lower() for k in ["beta", "r2"])
+            if "beta" in os.path.basename(f).lower()
         ]
         with st.expander(f"📐 Diagnóstico de Riesgo Sistemático (Beta vs. R² contra {config.BENCHMARK})", expanded=True):
             if archivos_betas:
@@ -342,7 +352,7 @@ class TabRiesgoView:
             else:
                 st.info("No se encontró el gráfico de incertidumbre de estimación en la carpeta de salida.")
 
-        # 8. Diagnóstico Fundamental de Solvencia (Altman Z-Score) — debajo de Incertidumbre
+        # 8. Diagnóstico Fundamental de Solvencia (Altman Z-Score)
         archivos_zscore = [
             f for f in archivos_png
             if any(k in os.path.basename(f).lower() for k in ["altman", "z_score", "zscore", "solvencia"])
@@ -353,7 +363,8 @@ class TabRiesgoView:
                     st.image(ruta_z, width="stretch")
             else:
                 st.info(
-                    "No se generó gráfico de Altman Z-Score (aplica solo a acciones corporativas con estados financieros).")
+                    "No se generó gráfico de Altman Z-Score (aplica solo a acciones corporativas con estados financieros)."
+                )
 
         archivos_cluster = [
             p for p in [ruta_cluster, os.path.join(config.OUTPUT_DIR, "correlaciones.png")]

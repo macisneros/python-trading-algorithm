@@ -7,3 +7,7 @@ riskfolio-lib
 quantstats
 plotly
 openpyxl
+streamlit
+watchdog
+fpdf2
+kaleido

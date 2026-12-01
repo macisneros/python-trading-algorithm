@@ -14,6 +14,8 @@ Coordina de extremo a extremo la ejecución del sistema de gestión de portafoli
 """
 
 import os
+import subprocess
+import sys
 import warnings
 import pandas as pd
 import yfinance as yf
@@ -34,8 +36,8 @@ pd.set_option('display.width', 1000)
 
 
 def construir_views_bl(
-    tickers: list[str],
-    views_config: list[dict] = config.BL_VIEWS
+        tickers: list[str],
+        views_config: list[dict] = config.BL_VIEWS
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Construye dinámicamente las matrices P (selección de activos) y Q (retornos esperados)
@@ -105,9 +107,9 @@ def main() -> None:
     desc_diario, desc_mensual = diag.exportar_estadisticas_descriptivas()
     print("\nEstadísticas Descriptivas Mensuales (Media, Desv. Estándar y Cuartiles):")
     print(desc_mensual[
-        ['Media', 'Desv_Estandar', 'Cuartil_1_(25%)', 'Mediana_Q2_(50%)',
-         'Cuartil_3_(75%)', 'Retorno_Anualizado', 'Volatilidad_Anualizada']
-    ].round(4))
+              ['Media', 'Desv_Estandar', 'Cuartil_1_(25%)', 'Mediana_Q2_(50%)',
+               'Cuartil_3_(75%)', 'Retorno_Anualizado', 'Volatilidad_Anualizada']
+          ].round(4))
 
     # =========================================================================
     # PASO 3: OPTIMIZACIÓN DE CARTERAS Y VALIDACIÓN TEÓRICA (BENNINGA CAP. 8-9)
@@ -265,4 +267,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--ui" in sys.argv:
+        ruta_app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
+        print("\n🚀 Abriendo interfaz web interactiva en el navegador...")
+        subprocess.run([sys.executable, "-m", "streamlit", "run", ruta_app])
+    else:
+        main()

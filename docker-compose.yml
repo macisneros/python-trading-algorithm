@@ -1,0 +1,9 @@
+services:
+  trading-app:
+    build: .
+    container_name: trading-algoritm-container
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./outputs:/app/outputs
+    restart: unless-stopped

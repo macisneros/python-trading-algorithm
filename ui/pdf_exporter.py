@@ -94,7 +94,7 @@ def _render_barras_riesgo_mpl(
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _render_plotly_como_mpl(_fig, cache_key: str, titulo_fallback: str = "") -> bytes:
-    """Extrae los arrays reales de una figura Plotly y los dibuja en Matplotlib a color en ~0.03s."""
+    """Extrae los arrays reales de una figura Plotly (líneas, scatter y barras H/V) y los dibuja en Matplotlib."""
     if isinstance(_fig, str):
         _fig = pio.from_json(_fig)
 
@@ -102,6 +102,7 @@ def _render_plotly_como_mpl(_fig, cache_key: str, titulo_fallback: str = "") -> 
     marcadores = ["o", "s", "^", "D", "v", "P", "X", "*"]
 
     fig, ax = plt.subplots(figsize=(8.6, 3.9), dpi=125)
+    tiene_barras_h = False
 
     for idx, traza in enumerate(_fig.data):
         t_type = traza.type or "scatter"
@@ -110,15 +111,65 @@ def _render_plotly_como_mpl(_fig, cache_key: str, titulo_fallback: str = "") -> 
             continue
 
         x_arr = np.asarray(traza.x, dtype=object).ravel()
-        y_raw = np.asarray(traza.y, dtype=object).ravel()
-        if x_arr.size == 0 or y_raw.size == 0:
-            continue
-
-        y_num = pd.to_numeric(pd.Series(y_raw), errors="coerce").to_numpy()
-        if np.all(np.isnan(y_num)):
+        y_arr = np.asarray(traza.y, dtype=object).ravel()
+        if x_arr.size == 0 or y_arr.size == 0:
             continue
 
         color = "#111111" if "SPY" in nombre else paleta[idx % len(paleta)]
+
+        # 1. Gráficas de Barras (horizontales y verticales, ej. Portfolio Improvement Rule)
+        if t_type == "bar":
+            orientacion = getattr(traza, "orientation", None) or ("h" if isinstance(y_arr[0], str) else "v")
+            colores_raw = getattr(traza.marker, "color", None)
+
+            if orientacion == "h":
+                tiene_barras_h = True
+                x_num = pd.to_numeric(pd.Series(x_arr), errors="coerce").to_numpy()
+                y_labels = [str(v) for v in y_arr]
+                if isinstance(colores_raw, (list, tuple, np.ndarray)) and len(colores_raw) == len(x_num):
+                    bar_colors = list(colores_raw)
+                elif isinstance(colores_raw, str):
+                    bar_colors = colores_raw
+                else:
+                    bar_colors = ["#2ca02c" if v >= 0 else "#d62728" for v in x_num]
+
+                y_pos = np.arange(len(y_labels))
+                barras = ax.barh(y_pos, x_num, color=bar_colors, height=0.55, edgecolor="none", zorder=3)
+                ax.set_yticks(y_pos)
+                ax.set_yticklabels(y_labels, fontsize=8.5)
+                ax.axvline(0.0, color="#333333", linestyle="--", linewidth=1.1, zorder=4)
+
+                # Etiquetas de valor en cada barra
+                span = max(np.nanmax(np.abs(x_num)) * 0.18, 0.2) if x_num.size > 0 else 0.5
+                ax.set_xlim(min(0.0, np.nanmin(x_num)) - span, max(0.0, np.nanmax(x_num)) + span)
+                for bar, val in zip(barras, x_num):
+                    if not np.isnan(val):
+                        offset = 4 if val >= 0 else -4
+                        align_h = "left" if val >= 0 else "right"
+                        ax.annotate(
+                            f"{val:+.2f}%",
+                            xy=(val, bar.get_y() + bar.get_height() / 2),
+                            xytext=(offset, 0),
+                            textcoords="offset points",
+                            va="center",
+                            ha=align_h,
+                            fontsize=8,
+                            fontweight="bold",
+                            color="#222222",
+                        )
+            else:
+                y_num = pd.to_numeric(pd.Series(y_arr), errors="coerce").to_numpy()
+                x_labels = [str(v) for v in x_arr]
+                x_pos = np.arange(len(x_labels))
+                ax.bar(x_pos, y_num, color=color, width=0.55, label=nombre, zorder=3)
+                ax.set_xticks(x_pos)
+                ax.set_xticklabels(x_labels, fontsize=8.5)
+            continue
+
+        # 2. Gráficas de Líneas y Dispersión (Scatter)
+        y_num = pd.to_numeric(pd.Series(y_arr), errors="coerce").to_numpy()
+        if np.all(np.isnan(y_num)):
+            continue
 
         # Líneas de referencia horizontales (2 puntos con mismo valor Y)
         if y_num.size == 2 and x_arr.size != 2 and np.isclose(y_num[0], y_num[1], equal_nan=False):
@@ -128,7 +179,6 @@ def _render_plotly_como_mpl(_fig, cache_key: str, titulo_fallback: str = "") -> 
         if x_arr.size != y_num.size:
             continue
 
-        # Conversión segura de fechas ISO para ejes temporales
         try:
             if isinstance(x_arr[0], str) and len(x_arr[0]) >= 10 and x_arr[0][4] == "-":
                 x_plot = pd.to_datetime(x_arr)
@@ -170,8 +220,8 @@ def _render_plotly_como_mpl(_fig, cache_key: str, titulo_fallback: str = "") -> 
     if ylabel:
         ax.set_ylabel(str(ylabel), fontsize=8.5)
     ax.tick_params(axis="both", labelsize=8)
-    ax.grid(True, alpha=0.25)
-    if len(_fig.data) > 1:
+    ax.grid(True, axis="x" if tiene_barras_h else "both", alpha=0.25)
+    if len(_fig.data) > 1 and not tiene_barras_h:
         ax.legend(fontsize=7.5, loc="best", ncol=2 if len(_fig.data) > 6 else 1)
     fig.tight_layout()
 

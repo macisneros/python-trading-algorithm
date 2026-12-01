@@ -185,7 +185,7 @@ class TabRiesgoView:
             eje_x="Retorno Mensual (%)",
             color_barras="rgba(44, 160, 44, 0.70)",
             decimales=2,
-            nbins=18,
+            nbins=32, # <-- Subido de 18 a 32 segmentos
             recortar_outliers_eje=False,
         )
         fig_diaria = self._crear_figura_campana(
@@ -194,7 +194,7 @@ class TabRiesgoView:
             eje_x="Retorno Diario (%)",
             color_barras="rgba(31, 119, 180, 0.70)",
             decimales=3,
-            nbins=36,
+            nbins=110,
             recortar_outliers_eje=True,
         )
 

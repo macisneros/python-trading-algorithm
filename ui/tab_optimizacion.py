@@ -11,17 +11,33 @@ from ui.data_service import UIDataService
 
 
 class TabOptimizacionView:
-    """Renderiza la Pestaña 2: Asignación de Pesos, Riesgo Marginal, Frontera de Black y PIR."""
+    """Renderiza la pestaña 2: Optimización Estática y Portfolio Improvement Rule."""
 
-    def __init__(self, tickers_sel: list[str], candidatos_sel: list[str], start_date,
-                 y_mensual: pd.DataFrame, views_key: tuple, P, Q):
-        self.tickers_sel = tickers_sel
+    def __init__(
+        self,
+        tickers_validos: list[str],
+        candidatos_sel: list[str],
+        start_date,
+        start_str: str,
+        views_key: tuple,
+        opt_key: tuple,
+        y_mensual,
+        rf_mensual: float,
+        output_dir: str,
+        p_df=None,
+        q_df=None,
+    ):
+        self.tickers_validos = tickers_validos
         self.candidatos_sel = candidatos_sel
         self.start_date = start_date
-        self.y_mensual = y_mensual
+        self.start_str = start_str
         self.views_key = views_key
-        self.P = P
-        self.Q = Q
+        self.opt_key = opt_key
+        self.y_mensual = y_mensual
+        self.rf_mensual = rf_mensual
+        self.output_dir = output_dir
+        self.p_df = p_df
+        self.q_df = q_df
 
     @staticmethod
     def _mostrar_pngs_individuales_colapsados(palabras_clave: list[str], icono: str = "📈"):
@@ -35,10 +51,23 @@ class TabOptimizacionView:
     def render(self) -> dict:
         st.subheader("Comparación de Asignación de Pesos por Modelo")
         df_pesos = UIDataService.optimizar_modelos_cacheados(
-            tuple(self.tickers_sel), str(self.start_date), self.views_key,
-            self.y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, self.P, self.Q
+            tuple(self.tickers_validos),
+            self.start_str,
+            self.views_key,
+            self.opt_key,
+            self.y_mensual,
+            self.rf_mensual,
+            self.output_dir,
+            self.p_df,
+            self.q_df,
         )
-        st.dataframe((df_pesos * 100).round(2).astype(str) + '%', width="stretch")
+
+        st.dataframe(
+            df_pesos.style.format("{:.2%}"),
+            width='stretch',
+        )
+
+        st.bar_chart(df_pesos, width='stretch')
 
         col_a, col_b = st.columns(2)
         with col_a:
@@ -58,15 +87,15 @@ class TabOptimizacionView:
             rc_pct = (w_vec * mrc) / vol_port * 100
 
             df_rc = pd.DataFrame({
-                'Activo': df_pesos.index,
-                'Peso Capital (%)': w_vec * 100,
-                'Contribución al Riesgo (%)': rc_pct
+                "Activo": df_pesos.index,
+                "Peso Capital (%)": w_vec * 100,
+                "Contribución al Riesgo (%)": rc_pct
             })
             fig_rc = px.bar(
-                df_rc, x='Activo', y=['Peso Capital (%)', 'Contribución al Riesgo (%)'],
-                barmode='group', title=f"Capital vs. Riesgo Aportado - {modelo_dona}"
+                df_rc, x="Activo", y=["Peso Capital (%)", "Contribución al Riesgo (%)"],
+                barmode="group", title=f"Capital vs. Riesgo Aportado - {modelo_dona}"
             )
-            fig_rc.update_layout(template='plotly_white')
+            fig_rc.update_layout(template="plotly_white")
             st.plotly_chart(fig_rc, width="stretch")
 
         fig_black_out = self._render_frontera_black()

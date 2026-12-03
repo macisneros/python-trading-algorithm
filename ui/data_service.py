@@ -1,58 +1,271 @@
-import os
-import sys
 from concurrent.futures import ThreadPoolExecutor
+import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
-
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
-
-import config
-from data_handler import DataHandler
-from risk_diagnostics import RiskDiagnostics
-from portfolio_optimizer import PortfolioOptimizer
 from backtest_engine import BacktestEngine
+from portfolio_optimizer import PortfolioOptimizer
+
+
+def _normalizar_ventana(val: int) -> int | None:
+    return None if not val or int(val) <= 0 else int(val)
 
 
 def _worker_backtest(args):
     """Worker concurrente para cada estrategia de backtesting."""
-    nombre_modelo, y_d, y_m, rf_mensual, output_dir, costo_bps_val, freq_reb_val, p_df, q_df = args
-    opt_proc = PortfolioOptimizer(y_mensual=y_m, rf_mensual=rf_mensual, output_dir=output_dir)
+    (
+        nombre_modelo, y_d, y_m, rf_mensual, output_dir,
+        costo_bps_val, freq_reb_val, p_df, q_df,
+        method_cov, permitir_cortos, ventana_meses, emrp_mensual
+    ) = args
+    opt_proc = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual, method_cov=method_cov, output_dir=output_dir
+    )
     bt_proc = BacktestEngine(y_diario=y_d, y_mensual=y_m, optimizer=opt_proc, costo_bps=costo_bps_val)
     if nombre_modelo == "Equal Weight":
-        serie = bt_proc.calcular_equal_weight(freq_meses=freq_reb_val)
+        serie = bt_proc.calcular_equal_weight(freq_meses=freq_reb_val, ventana_meses=ventana_meses)
     elif nombre_modelo == "BL":
-        serie = bt_proc.ejecutar_backtest(modelo="BL", freq_meses=freq_reb_val, P=p_df, Q=q_df)
+        serie = bt_proc.ejecutar_backtest(
+            modelo="BL", freq_meses=freq_reb_val, ventana_meses=ventana_meses,
+            P=p_df, Q=q_df, method_cov=method_cov, emrp_mensual=emrp_mensual
+        )
     else:
-        serie = bt_proc.ejecutar_backtest(modelo=nombre_modelo, freq_meses=freq_reb_val)
+        serie = bt_proc.ejecutar_backtest(
+            modelo=nombre_modelo, freq_meses=freq_reb_val, ventana_meses=ventana_meses,
+            method_cov=method_cov, permitir_cortos=permitir_cortos
+        )
     return serie, bt_proc.resumen_costos
 
 
 def _worker_optimizacion(args):
-    """Worker concurrente para la optimización estática (Tab 2)."""
-    y_m, rf_mensual, output_dir, p_df, q_df = args
-    opt_proc = PortfolioOptimizer(y_mensual=y_m, rf_mensual=rf_mensual, output_dir=output_dir)
-    return opt_proc.comparar_y_exportar_modelos(P=p_df, Q=q_df)
+    """Worker concurrente para la optimización estática con parámetros independientes por modelo."""
+    y_m, rf_mensual, output_dir, p_df, q_df, opt_cfg = args
+
+    opt_ms = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual,
+        method_cov=opt_cfg["ms_method_cov"], output_dir=output_dir
+    )
+    w_sharpe = opt_ms.optimizar_sharpe(permitir_cortos=opt_cfg["ms_permitir_cortos"])
+
+    opt_mr = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual,
+        method_cov=opt_cfg["mr_method_cov"], output_dir=output_dir
+    )
+    w_min = opt_mr.optimizar_min_risk(permitir_cortos=opt_cfg["mr_permitir_cortos"])
+
+    opt_rp = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual,
+        method_cov=opt_cfg["rp_method_cov"], output_dir=output_dir
+    )
+    w_rp = opt_rp.optimizar_risk_parity(method_cov=opt_cfg["rp_method_cov"])
+
+    emrp_bl_mensual = (float(opt_cfg["bl_emrp_pct"]) / 100.0) / 12.0
+    opt_bl = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual, emrp_mensual=emrp_bl_mensual,
+        method_cov=opt_cfg["bl_method_cov"], output_dir=output_dir
+    )
+    w_bl = opt_bl.optimizar_black_litterman(
+        P=p_df, Q=q_df, method_cov=opt_cfg["bl_method_cov"], emrp_mensual=emrp_bl_mensual
+    )
+
+    return pd.DataFrame({
+        "Max_Sharpe": w_sharpe,
+        "Min_Risk": w_min,
+        "Risk_Parity": w_rp,
+        "Black_Litterman": w_bl,
+    })
 
 
 class UIDataService:
-    """Gestiona descargas incrementales en Yahoo Finance y cómputo paralelo ligero."""
+    """Servicio de datos, matrices Black-Litterman, optimización y backtesting cacheado."""
 
     @staticmethod
-    @st.cache_data(ttl=3600, show_spinner=False)
-    def _descargar_lote_mercado(tickers_nuevos_tuple: tuple, benchmark: str, start: str):
-        dh = DataHandler(tickers=list(tickers_nuevos_tuple), benchmark=benchmark, start_date=str(start))
-        y_d, spy_d = dh.obtener_retornos_diarios()
-        y_m = dh.obtener_retornos_mensuales()
-        return y_d, spy_d, y_m
+    def construir_matrices_pq(tickers_validos: list[str], views_validas: list[dict]):
+        n = len(tickers_validos)
+        if not views_validas or n == 0:
+            return [], (), None, None
+
+        p_rows = []
+        q_vals = []
+        views_limpias = []
+        for v in views_validas:
+            fila = np.zeros(n, dtype=float)
+            a1 = v.get("activo_1")
+            a2 = v.get("activo_2")
+            ret_anual = float(v.get("retorno", 0.0))
+            ret_mensual = (ret_anual / 100.0) / 12.0
+
+            if a1 not in tickers_validos:
+                continue
+            idx1 = tickers_validos.index(a1)
+
+            if v.get("tipo") == "Relativo":
+                if a2 not in tickers_validos or a2 == a1:
+                    continue
+                idx2 = tickers_validos.index(a2)
+                fila[idx1] = 1.0
+                fila[idx2] = -1.0
+                views_limpias.append({"tipo": "Relativo", "activo_1": a1, "activo_2": a2, "retorno": ret_anual})
+            else:
+                fila[idx1] = 1.0
+                views_limpias.append({"tipo": "Absoluto", "activo_1": a1, "activo_2": "-", "retorno": ret_anual})
+
+            p_rows.append(fila)
+            q_vals.append([ret_mensual])
+
+        if not p_rows:
+            return [], (), None, None
+
+        p_df = pd.DataFrame(p_rows, columns=tickers_validos)
+        q_df = pd.DataFrame(q_vals, columns=["Retorno_Esperado"])
+        views_key = tuple(
+            (v["tipo"], v["activo_1"], v["activo_2"], float(v["retorno"]))
+            for v in views_limpias
+        )
+        return views_limpias, views_key, p_df, q_df
 
     @staticmethod
-    @st.cache_data(ttl=3600, show_spinner=False)
-    def _descargar_lote_candidatos(cands_nuevos_tuple: tuple, start: str):
-        dh_cand = DataHandler(tickers=list(cands_nuevos_tuple), benchmark=config.BENCHMARK, start_date=str(start))
-        return dh_cand.obtener_retornos_mensuales()
+    @st.cache_data(ttl=3600, show_spinner="Sincronizando precios históricos...")
+    def sincronizar_datos_mercado(tickers_list: list[str], benchmark_ticker: str, start_date):
+        start_str = str(start_date)
+        todos = list(dict.fromkeys(list(tickers_list) + [benchmark_ticker]))
+        data = yf.download(
+            todos,
+            start=start_str,
+            auto_adjust=True,
+            progress=False,
+            threads=False
+        )
+        if data.empty:
+            raise ValueError("No se recibieron datos históricos desde yfinance.")
+
+        if isinstance(data.columns, pd.MultiIndex):
+            precios = data["Close"] if "Close" in data.columns.get_level_values(0) else data.xs("Close", axis=1, level=0)
+        else:
+            precios = data
+
+        precios = precios.dropna(how="all")
+        if benchmark_ticker not in precios.columns:
+            raise ValueError(f"No se encontraron datos para el benchmark {benchmark_ticker}.")
+
+        spy_precios = precios[benchmark_ticker].dropna()
+        spy_diario = spy_precios.pct_change().dropna()
+
+        activos_cols = [t for t in tickers_list if t in precios.columns]
+        precios_activos = precios[activos_cols].ffill().dropna(how="all")
+        y_diario = precios_activos.pct_change().dropna(how="all")
+
+        precios_mensual = precios_activos.resample("ME").last().dropna(how="all")
+        y_mensual = precios_mensual.pct_change().dropna(how="all")
+
+        return y_diario, spy_diario, y_mensual
+
+    @staticmethod
+    @st.cache_data(ttl=3600, show_spinner="Sincronizando candidatos externos...")
+    def sincronizar_retornos_candidatos(candidatos_list: list[str], start_date):
+        if not candidatos_list:
+            return pd.DataFrame()
+        data = yf.download(
+            list(candidatos_list),
+            start=str(start_date),
+            auto_adjust=True,
+            progress=False,
+            threads=False
+        )
+        if data.empty:
+            return pd.DataFrame()
+
+        if isinstance(data.columns, pd.MultiIndex):
+            precios = data["Close"] if "Close" in data.columns.get_level_values(0) else data.xs("Close", axis=1, level=0)
+        else:
+            precios = data
+
+        precios_m = precios.ffill().resample("ME").last().dropna(how="all")
+        return precios_m.pct_change().dropna(how="all")
+
+    @staticmethod
+    @st.cache_data(ttl=3600, show_spinner="Calculando diagnósticos de riesgo...")
+    def generar_diagnosticos_cacheados(
+            tickers_tuple: tuple,
+            start_str: str,
+            _y_d,
+            _y_m,
+            _spy_d,
+            rf_anual: float = 0.04,
+            output_dir: str = "outputs",
+            ventana_meses: int | None = None,
+    ):
+        """Calcula y cachea diagnósticos, matriz de covarianza y ambas tablas de estabilidad."""
+        cov_m = _y_m.cov()
+        cov_a = cov_m * 12.0
+        corr_m = _y_m.corr()
+        vol_anual = _y_m.std() * np.sqrt(12.0)
+        ret_anual = _y_m.mean() * 12.0
+
+        df_benninga = UIDataService._construir_tabla_diagnostico(_y_m, ventana_meses=ventana_meses)
+        df_covarianza = UIDataService._construir_tabla_diagnostico(_y_m, ventana_meses=ventana_meses)
+
+        return {
+            "cov_mensual": cov_m,
+            "cov_anual": cov_a,
+            "matriz_cov": cov_a,
+            "corr_mensual": corr_m,
+            "vol_anual": vol_anual,
+            "ret_anual": ret_anual,
+            "rf_anual": rf_anual,
+            "output_dir": output_dir,
+            "diagnostico_benninga": df_benninga,
+            "diagnostico_covarianza": df_covarianza,
+        }
+
+    @staticmethod
+    def _construir_tabla_diagnostico(df_retornos: pd.DataFrame, ventana_meses: int | None = None) -> pd.DataFrame:
+        n_activos = int(df_retornos.shape[1])
+        t_hist = int(df_retornos.shape[0])
+
+        def _estado(ratio: float, cond: float) -> str:
+            if ratio < 2.0 or cond > 150.0 or not np.isfinite(cond):
+                return "Crítica / Casi Singular (Usar Shrinkage/RP)"
+            if ratio < 5.0 or cond > 100.0:
+                return "Moderada"
+            return "Estable"
+
+        def _cond_num(sub_df: pd.DataFrame) -> float:
+            if sub_df.empty or n_activos == 0:
+                return 0.0
+            cov_m = sub_df.cov().fillna(0.0).values
+            vals = np.linalg.eigvalsh(cov_m)
+            pos = vals[vals > 1e-12]
+            if len(pos) == 0:
+                return float("inf")
+            return round(float(pos.max() / pos.min()), 2)
+
+        ratio_hist = round(t_hist / n_activos, 2) if n_activos > 0 else 0.0
+        cond_hist = _cond_num(df_retornos)
+
+        if ventana_meses and int(ventana_meses) > 0:
+            t_win = min(int(ventana_meses), t_hist)
+        else:
+            t_win = min(t_hist, max(12, 2 * n_activos))
+
+        sub_win = df_retornos.tail(t_win) if t_win > 0 else df_retornos
+        ratio_win = round(len(sub_win) / n_activos, 2) if n_activos > 0 else 0.0
+        cond_win = _cond_num(sub_win)
+
+        return pd.DataFrame([
+            {
+                "Muestra": f"Historial Completo (T={t_hist} meses, N={n_activos})",
+                "Ratio_T_sobre_N": ratio_hist,
+                "Numero_Condicion": cond_hist,
+                "Estado_Numerico": _estado(ratio_hist, cond_hist),
+            },
+            {
+                "Muestra": f"Ventana Backtest (T={len(sub_win)} meses, N={n_activos})",
+                "Ratio_T_sobre_N": ratio_win,
+                "Numero_Condicion": cond_win,
+                "Estado_Numerico": _estado(ratio_win, cond_win),
+            },
+        ])
 
     @staticmethod
     @st.cache_data(ttl=3600, show_spinner=False)
@@ -69,178 +282,100 @@ class UIDataService:
             df.columns = pd.MultiIndex.from_product([df.columns, tickers_list])
         return df
 
-    @classmethod
-    def sincronizar_datos_mercado(cls, tickers_sel: list[str], benchmark: str, start_date):
-        start_str = str(start_date)
-        store = st.session_state.get("market_data_store")
-
-        if store is None or store.get("start_str") != start_str or store.get("benchmark") != benchmark:
-            store = {
-                "start_str": start_str,
-                "benchmark": benchmark,
-                "y_diario": pd.DataFrame(),
-                "y_mensual": pd.DataFrame(),
-                "spy_diario": pd.Series(dtype=float),
-            }
-
-        actuales_set = set(store["y_mensual"].columns)
-        solicitados_set = set(tickers_sel)
-
-        nuevos = [t for t in tickers_sel if t not in actuales_set]
-        retirados = [t for t in actuales_set if t not in solicitados_set]
-
-        if nuevos:
-            with st.spinner(f"Descargando información: {', '.join(nuevos)}..."):
-                y_d_new, spy_d_new, y_m_new = cls._descargar_lote_mercado(tuple(nuevos), benchmark, start_str)
-
-            if store["spy_diario"].empty:
-                store["spy_diario"] = spy_d_new
-
-            if store["y_diario"].empty:
-                store["y_diario"] = y_d_new
-            else:
-                cols_add_d = [c for c in y_d_new.columns if c not in store["y_diario"].columns]
-                if cols_add_d:
-                    store["y_diario"] = pd.concat([store["y_diario"], y_d_new[cols_add_d]], axis=1).dropna(how="all")
-
-            if store["y_mensual"].empty:
-                store["y_mensual"] = y_m_new
-            else:
-                cols_add_m = [c for c in y_m_new.columns if c not in store["y_mensual"].columns]
-                if cols_add_m:
-                    store["y_mensual"] = pd.concat([store["y_mensual"], y_m_new[cols_add_m]], axis=1).dropna(how="all")
-
-        if retirados:
-            cols_mantener_d = [c for c in store["y_diario"].columns if c not in retirados]
-            cols_mantener_m = [c for c in store["y_mensual"].columns if c not in retirados]
-            store["y_diario"] = store["y_diario"][cols_mantener_d]
-            store["y_mensual"] = store["y_mensual"][cols_mantener_m]
-
-        orden_d = [t for t in tickers_sel if t in store["y_diario"].columns]
-        orden_m = [t for t in tickers_sel if t in store["y_mensual"].columns]
-        store["y_diario"] = store["y_diario"][orden_d]
-        store["y_mensual"] = store["y_mensual"][orden_m]
-
-        st.session_state["market_data_store"] = store
-        return store["y_diario"], store["spy_diario"], store["y_mensual"]
-
-    @classmethod
-    def sincronizar_retornos_candidatos(cls, candidatos_sel: list[str], start_date):
-        start_str = str(start_date)
-        store = st.session_state.get("candidatos_data_store")
-
-        if store is None or store.get("start_str") != start_str:
-            store = {"start_str": start_str, "y_mensual": pd.DataFrame()}
-
-        actuales_set = set(store["y_mensual"].columns)
-        solicitados_set = set(candidatos_sel)
-
-        nuevos = [c for c in candidatos_sel if c not in actuales_set]
-        retirados = [c for c in actuales_set if c not in solicitados_set]
-
-        if nuevos:
-            with st.spinner(f"Buscando información de: {', '.join(nuevos)}..."):
-                y_m_new = cls._descargar_lote_candidatos(tuple(nuevos), start_str)
-            if store["y_mensual"].empty:
-                store["y_mensual"] = y_m_new
-            else:
-                cols_add = [c for c in y_m_new.columns if c not in store["y_mensual"].columns]
-                if cols_add:
-                    store["y_mensual"] = pd.concat([store["y_mensual"], y_m_new[cols_add]], axis=1).dropna(how="all")
-
-        if retirados:
-            cols_keep = [c for c in store["y_mensual"].columns if c not in retirados]
-            store["y_mensual"] = store["y_mensual"][cols_keep]
-
-        orden_c = [c for c in candidatos_sel if c in store["y_mensual"].columns]
-        store["y_mensual"] = store["y_mensual"][orden_c]
-        st.session_state["candidatos_data_store"] = store
-        return store["y_mensual"]
-
-    @classmethod
-    def sincronizar_ohlc_tactico(cls, tickers_sel: list[str], benchmark: str):
-        store = st.session_state.get("ohlc_data_store")
-        requeridos = list(dict.fromkeys(list(tickers_sel) + [benchmark]))
-
-        if store is None or store.get("benchmark") != benchmark or store.get("df") is None:
-            df_init = cls._descargar_lote_ohlc(tuple(requeridos))
-            store = {"benchmark": benchmark, "tickers": set(requeridos), "df": df_init}
-            st.session_state["ohlc_data_store"] = store
-            return df_init
-
-        actuales_set = store["tickers"]
-        solicitados_set = set(requeridos)
-
-        nuevos = [t for t in requeridos if t not in actuales_set]
-        retirados = [t for t in actuales_set if t not in solicitados_set and t != benchmark]
-
-        df_actual = store["df"]
-
-        if nuevos:
-            df_new = cls._descargar_lote_ohlc(tuple(nuevos))
-            if not isinstance(df_new.columns, pd.MultiIndex):
-                df_new.columns = pd.MultiIndex.from_product([df_new.columns, nuevos])
-            if not isinstance(df_actual.columns, pd.MultiIndex):
-                prev_t = list(actuales_set)
-                df_actual.columns = pd.MultiIndex.from_product([df_actual.columns, prev_t])
-            df_actual = pd.concat([df_actual, df_new], axis=1)
-            df_actual = df_actual.loc[:, ~df_actual.columns.duplicated()]
-
-        if retirados and isinstance(df_actual.columns, pd.MultiIndex):
-            mask_keep = ~df_actual.columns.get_level_values(1).isin(retirados)
-            df_actual = df_actual.loc[:, mask_keep]
-
-        store["tickers"] = solicitados_set
-        store["df"] = df_actual
-        st.session_state["ohlc_data_store"] = store
-        return df_actual
-
-    @classmethod
-    def cargar_ohlc_tactico(cls, tickers_tuple: tuple, benchmark: str):
-        return cls.sincronizar_ohlc_tactico(list(tickers_tuple), benchmark)
-
     @staticmethod
-    @st.cache_data(ttl=3600, show_spinner="Calculando diagnósticos y gráficos estadísticos...")
-    def generar_diagnosticos_cacheados(
-            tickers_tuple: tuple, start_str: str, _y_d, _y_m, _spy_d, output_dir: str
-    ):
-        diag_local = RiskDiagnostics(y_diario=_y_d, y_mensual=_y_m, output_dir=output_dir)
-        errores_diag = {}
+    @st.cache_data(ttl=3600, show_spinner="Cargando datos OHLC tácticos...")
+    def cargar_ohlc_tactico(tickers_tuple: tuple, benchmark_ticker: str = "SPY"):
+        """Devuelve un DataFrame OHLC con niveles (Campo, Ticker) para la Mesa Táctica."""
+        todos = tuple(dict.fromkeys(list(tickers_tuple) + ([benchmark_ticker] if benchmark_ticker else [])))
+        if not todos:
+            return pd.DataFrame()
 
-        try:
-            res_completo = diag_local.ejecutar_diagnostico_completo(
-                benchmark_diario=_spy_d,
-                modo_rapido_ui=True
-            )
-            df_cov = res_completo.get("covarianza", diag_local.diagnosticar_matriz_covarianza(ventana_meses=None))
-            return df_cov, errores_diag
-        except Exception as e:
-            errores_diag["ejecutar_diagnostico_completo"] = str(e)
+        df_raw = UIDataService._descargar_lote_ohlc(todos)
+        if df_raw is None or df_raw.empty:
+            return pd.DataFrame()
 
-        df_cov = diag_local.diagnosticar_matriz_covarianza(ventana_meses=None)
-        return df_cov, errores_diag
+        if isinstance(df_raw.columns, pd.MultiIndex):
+            lvl0 = list(df_raw.columns.get_level_values(0).unique())
+            lvl1 = list(df_raw.columns.get_level_values(1).unique())
+            campos_ohlc = {"Open", "High", "Low", "Close", "Adj Close", "Volume"}
+
+            if not any(c in campos_ohlc for c in lvl0) and any(c in campos_ohlc for c in lvl1):
+                df_ohlc = df_raw.swaplevel(0, 1, axis=1)
+            else:
+                df_ohlc = df_raw
+
+            if "Close" not in df_ohlc.columns.get_level_values(0) and "Adj Close" in df_ohlc.columns.get_level_values(0):
+                adj = df_ohlc["Adj Close"]
+                for col in adj.columns:
+                    df_ohlc[("Close", col)] = adj[col]
+
+            return df_ohlc.sort_index(axis=1)
+
+        return df_raw
 
     @staticmethod
     @st.cache_data(ttl=3600, show_spinner="Ejecutando modelos y backtesting...")
     def ejecutar_todo_en_paralelo(
-            tickers_tuple: tuple, start_str: str, costo_bps_val: int, freq_reb_val: int, views_key: tuple,
-            _y_d, _y_m, rf_mensual: float, output_dir: str, _p_df, _q_df
+        tickers_tuple: tuple,
+        start_str: str,
+        costo_bps_val: int,
+        freq_reb_val: int,
+        views_key: tuple,
+        opt_key: tuple,
+        _y_d,
+        _y_m,
+        rf_mensual: float,
+        output_dir: str,
+        _p_df=None,
+        _q_df=None,
     ):
-        tareas_bt = {"Risk Parity": "RP", "Min Risk": "MinRisk", "Equal Weight": "Equal Weight"}
-        if _p_df is not None and _q_df is not None:
-            tareas_bt["Black-Litterman"] = "BL"
+        opt_cfg = dict(opt_key) if opt_key else {}
+        defaults_opt = {
+            "ms_method_cov": "ledoit",
+            "ms_permitir_cortos": False,
+            "ms_ventana_meses": 0,
+            "mr_method_cov": "ledoit",
+            "mr_permitir_cortos": False,
+            "mr_ventana_meses": 0,
+            "rp_method_cov": "ledoit",
+            "rp_ventana_meses": 0,
+            "bl_method_cov": "ledoit",
+            "bl_emrp_pct": 5.5,
+            "bl_ventana_meses": 0,
+        }
+        opt_cfg = {**defaults_opt, **opt_cfg}
+
+        emrp_bl_mensual = (float(opt_cfg["bl_emrp_pct"]) / 100.0) / 12.0
+        ventanas_auto = [
+            v for v in (
+                _normalizar_ventana(opt_cfg["ms_ventana_meses"]),
+                _normalizar_ventana(opt_cfg["mr_ventana_meses"]),
+                _normalizar_ventana(opt_cfg["rp_ventana_meses"]),
+                _normalizar_ventana(opt_cfg["bl_ventana_meses"]),
+            ) if v is not None
+        ]
+        ventana_ew = min(ventanas_auto) if ventanas_auto else None
+
+        config_bt = {
+            "Risk Parity": ("RP", opt_cfg["rp_method_cov"], False, _normalizar_ventana(opt_cfg["rp_ventana_meses"]), None),
+            "Min Risk": ("MinRisk", opt_cfg["mr_method_cov"], opt_cfg["mr_permitir_cortos"], _normalizar_ventana(opt_cfg["mr_ventana_meses"]), None),
+            "Equal Weight": ("Equal Weight", "ledoit", False, ventana_ew, None),
+            "Black-Litterman": ("BL", opt_cfg["bl_method_cov"], False, _normalizar_ventana(opt_cfg["bl_ventana_meses"]), emrp_bl_mensual),
+        }
 
         paquetes_bt = {
-            etiqueta: (cod, _y_d, _y_m, rf_mensual, output_dir, costo_bps_val, freq_reb_val, _p_df, _q_df)
-            for etiqueta, cod in tareas_bt.items()
+            etiqueta: (
+                cod, _y_d, _y_m, rf_mensual, output_dir, costo_bps_val, freq_reb_val, _p_df, _q_df,
+                m_cov, p_cortos, v_meses, emrp_m
+            )
+            for etiqueta, (cod, m_cov, p_cortos, v_meses, emrp_m) in config_bt.items()
+            if etiqueta != "Black-Litterman" or (_p_df is not None and _q_df is not None)
         }
 
         estrategias_res, costos_res = {}, {}
 
-        # ThreadPoolExecutor evita el overhead de spawn (re-importar numpy/cvxpy/riskfolio)
-        # mientras las rutinas C/Fortran de scipy/cvxpy liberan el GIL en paralelo.
         with ThreadPoolExecutor(max_workers=5) as exec_pool:
-            futuro_opt = exec_pool.submit(_worker_optimizacion, (_y_m, rf_mensual, output_dir, _p_df, _q_df))
+            futuro_opt = exec_pool.submit(_worker_optimizacion, (_y_m, rf_mensual, output_dir, _p_df, _q_df, opt_cfg))
             futuros_bt = {etq: exec_pool.submit(_worker_backtest, pkg) for etq, pkg in paquetes_bt.items()}
 
             df_pesos = futuro_opt.result()
@@ -254,43 +389,49 @@ class UIDataService:
 
     @staticmethod
     def optimizar_modelos_cacheados(
-            tickers_tuple: tuple, start_str: str, views_key: tuple, _y_m, rf_mensual: float, output_dir: str, _p_df,
-            _q_df
+        tickers_tuple: tuple,
+        start_str: str,
+        views_key: tuple,
+        opt_key: tuple,
+        _y_m,
+        rf_mensual: float,
+        output_dir: str,
+        _p_df=None,
+        _q_df=None,
     ):
-        # Si ya está en sesión desde ejecutar_todo_en_paralelo, devolver sin recalcular
         cache_opt = st.session_state.get("ultimo_df_pesos_cache")
-        clave_actual = (tickers_tuple, start_str, views_key)
+        clave_actual = (tickers_tuple, start_str, views_key, opt_key)
         if cache_opt is not None and cache_opt[0] == clave_actual:
             return cache_opt[1]
-        return _worker_optimizacion((_y_m, rf_mensual, output_dir, _p_df, _q_df))
+        return _worker_optimizacion((_y_m, rf_mensual, output_dir, _p_df, _q_df, dict(opt_key) if opt_key else {}))
 
     @staticmethod
     def ejecutar_backtesting_paralelo(
-            tickers_tuple: tuple, start_str: str, costo_bps_val: int, freq_reb_val: int, views_key: tuple,
-            _y_d, _y_m, rf_mensual: float, output_dir: str, _p_df, _q_df
+        tickers_tuple: tuple,
+        start_str: str,
+        costo_bps_val: int,
+        freq_reb_val: int,
+        views_key: tuple,
+        _y_d,
+        _y_m,
+        rf_mensual: float,
+        output_dir: str,
+        opt_key: tuple = (),
+        _p_df=None,
+        _q_df=None,
     ):
         _, estrategias_res, costos_res = UIDataService.ejecutar_todo_en_paralelo(
-            tickers_tuple, start_str, costo_bps_val, freq_reb_val, views_key,
-            _y_d, _y_m, rf_mensual, output_dir, _p_df, _q_df
+            tickers_tuple,
+            start_str,
+            costo_bps_val,
+            freq_reb_val,
+            views_key,
+            opt_key,
+            _y_d,
+            _y_m,
+            rf_mensual,
+            output_dir,
+            _p_df,
+            _q_df,
         )
         return estrategias_res, costos_res
-
-    @staticmethod
-    def construir_matrices_pq(tickers_sel: list[str], views_validas: list[dict]):
-        views_activas = [
-            v for v in views_validas
-            if v["activo_1"] in tickers_sel and (v["tipo"] == "Absoluto" or v["activo_2"] in tickers_sel)
-        ]
-        filas_p, valores_q = [], []
-        for v in views_activas:
-            fila = {t: 0.0 for t in tickers_sel}
-            fila[v["activo_1"]] = 1.0
-            if v["tipo"] == "Relativo":
-                fila[v["activo_2"]] = -1.0
-            filas_p.append([fila[t] for t in tickers_sel])
-            valores_q.append((v["retorno"] / 100.0) / 12.0)
-
-        P = pd.DataFrame(filas_p, columns=tickers_sel) if filas_p else None
-        Q = pd.DataFrame(valores_q) if valores_q else None
-        views_key = tuple((v["tipo"], v["activo_1"], v["activo_2"], v["retorno"]) for v in views_activas)
-        return views_activas, views_key, P, Q

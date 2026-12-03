@@ -126,58 +126,63 @@ class PortfolioOptimizer:
         w = port.optimization(model='Classic', rm='MV', obj='MinRisk', rf=self.rf_mensual, hist=True)
         return w['weights']
 
-    def optimizar_risk_parity(self, datos_ventana: pd.DataFrame = None) -> pd.Series:
-        """
-        Calcula la cartera de Paridad de Riesgo (Equal Risk Contribution), donde cada
-        activo contribuye exactamente en la misma proporción (1/N) al riesgo total del portafolio.
-
-        Args:
-            datos_ventana (pd.DataFrame, optional): Subconjunto de datos históricos.
-
-        Returns:
-            pd.Series: Ponderaciones óptimas Long-Only indexadas por ticker.
-        """
+    def optimizar_risk_parity(
+            self,
+            datos_ventana: pd.DataFrame = None,
+            method_cov: str = None
+    ) -> pd.Series:
         df = self.y_mensual if datos_ventana is None else datos_ventana
-        port = self._crear_portafolio_base(df, permitir_cortos=False)
-        w = port.rp_optimization(model='Classic', rm='MV', rf=self.rf_mensual, b=None, hist=True)
-        return w['weights']
+        cov_previo = self.method_cov
+        if method_cov is not None:
+            self.method_cov = method_cov
+        try:
+            port = self._crear_portafolio_base(df, permitir_cortos=False)
+            w = port.rp_optimization(model='Classic', rm='MV', rf=self.rf_mensual, b=None, hist=True)
+            return w['weights']
+        finally:
+            self.method_cov = cov_previo
 
     def optimizar_black_litterman(
         self,
         P: pd.DataFrame,
         Q: pd.DataFrame,
-        datos_ventana: pd.DataFrame = None
+        datos_ventana: pd.DataFrame = None,
+        method_cov: str = None,
+        emrp_mensual: float = None
     ) -> pd.Series:
         df = self.y_mensual if datos_ventana is None else datos_ventana
         n = df.shape[1]
 
-        # Si no hay views activos, retornar equilibrio de mercado (1/N)
         if P is None or Q is None or P.empty or Q.empty:
             return pd.Series([1.0 / n] * n, index=df.columns, name='weights')
 
-        port = self._crear_portafolio_base(df, permitir_cortos=False)
+        cov_previo = self.method_cov
+        if method_cov is not None:
+            self.method_cov = method_cov
+        try:
+            port = self._crear_portafolio_base(df, permitir_cortos=False)
+            w_eq = pd.DataFrame([1.0 / n] * n, index=df.columns, columns=['Weights'])
 
-        # Definir pesos de equilibrio referenciales equiponderados (1/N)
-        w_eq = pd.DataFrame([1.0 / n] * n, index=df.columns, columns=['Weights'])
+            cov_matrix = port.cov.values
+            w_vec = w_eq.values.flatten()
+            var_eq = float(w_vec.T @ cov_matrix @ w_vec)
+            emrp_uso = self.emrp_mensual if emrp_mensual is None else emrp_mensual
+            delta_estructural = emrp_uso / var_eq if var_eq > 0 else 2.5
 
-        # Calibrar aversión al riesgo estructural: delta = EMRP / Varianza_Equilibrio
-        cov_matrix = port.cov.values
-        w_vec = w_eq.values.flatten()
-        var_eq = float(w_vec.T @ cov_matrix @ w_vec)
-        delta_estructural = self.emrp_mensual / var_eq if var_eq > 0 else 2.5
+            with contextlib.redirect_stdout(io.StringIO()):
+                port.blacklitterman_stats(
+                    P=P,
+                    Q=Q,
+                    rf=self.rf_mensual,
+                    w=w_eq,
+                    delta=delta_estructural,
+                    eq=True
+                )
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            port.blacklitterman_stats(
-                P=P,
-                Q=Q,
-                rf=self.rf_mensual,
-                w=w_eq,
-                delta=delta_estructural,
-                eq=True
-            )
-
-        w = port.optimization(model='BL', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=False)
-        return w['weights']
+            w = port.optimization(model='BL', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=False)
+            return w['weights']
+        finally:
+            self.method_cov = cov_previo
 
     # =========================================================================
     # MÉTODOS ANALÍTICOS BASADOS EN BENNINGA CAP. 9 (PROPOSICIONES 1 A 5)

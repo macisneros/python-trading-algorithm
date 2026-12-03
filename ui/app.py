@@ -28,7 +28,7 @@ class PortfolioApp:
 
     def __init__(self):
         st.set_page_config(
-            page_title="Dashboard Cuantitativo de Portafolios",
+            page_title="Warren Health",
             page_icon="📈",
             layout="wide"
         )
@@ -66,15 +66,16 @@ class PortfolioApp:
             tickers_validos, params["views_validas"]
         )
 
-        # Renderizar botones de guardado/PDF antes de las vistas para respuesta instantánea al guardar
         self.sidebar.render_acciones_finales(params, views_activas)
+
+        opt_key = tuple(sorted(params["opt_independientes"].items()))
 
         df_pesos, _, _ = UIDataService.ejecutar_todo_en_paralelo(
             tuple(tickers_validos), str(params["start_date"]), params["costo_bps"], params["freq_reb"],
-            views_key, y_diario, y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, P, Q
+            views_key, opt_key, y_diario, y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, P, Q
         )
         st.session_state["ultimo_df_pesos_cache"] = (
-            (tuple(tickers_validos), str(params["start_date"]), views_key),
+            (tuple(tickers_validos), str(params["start_date"]), views_key, opt_key),
             df_pesos
         )
         t_paralelo = time.perf_counter()
@@ -102,13 +103,35 @@ class PortfolioApp:
 
         if vista_activa == secciones[1] or generando_pdf:
             res_t2 = TabOptimizacionView(
-                tickers_validos, params["candidatos_sel"], params["start_date"], y_mensual, views_key, P, Q
+                tickers_validos=tickers_validos,
+                candidatos_sel=params["candidatos_sel"],
+                start_date=params["start_date"],
+                start_str=str(params["start_date"]),
+                views_key=views_key,
+                opt_key=opt_key,
+                y_mensual=y_mensual,
+                rf_mensual=config.RF_MENSUAL,
+                output_dir=config.OUTPUT_DIR,
+                p_df=P,
+                q_df=Q,
             ).render()
 
         if vista_activa == secciones[2] or generando_pdf:
             res_t3 = TabBacktestingView(
-                tickers_validos, params["start_date"], y_diario, y_mensual, spy_diario,
-                params["costo_bps"], params["freq_reb"], views_key, P, Q
+                tickers_validos=tickers_validos,
+                start_str=str(params["start_date"]),
+                costo_bps=params["costo_bps"],
+                freq_reb=params["freq_reb"],
+                views_key=views_key,
+                opt_key=opt_key,
+                y_diario=y_diario,
+                y_mensual=y_mensual,
+                spy_diario=spy_diario,
+                rf_anual=config.RF_ANUAL,
+                rf_mensual=config.RF_MENSUAL,
+                output_dir=config.OUTPUT_DIR,
+                p_df=P,
+                q_df=Q,
             ).render()
 
         if vista_activa == secciones[3] or generando_pdf:
@@ -129,6 +152,7 @@ class PortfolioApp:
                 **res_t4,
             }
             self.pdf_exporter.ejecutar_si_solicitado(contexto_pdf)
+
 
 if __name__ == "__main__":
     app = PortfolioApp()

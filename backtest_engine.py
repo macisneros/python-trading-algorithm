@@ -56,7 +56,10 @@ class BacktestEngine:
             freq_meses: int = 3,
             ventana_meses: int | None = None,
             P: pd.DataFrame | None = None,
-            Q: pd.DataFrame | None = None
+            Q: pd.DataFrame | None = None,
+            method_cov: str | None = None,
+            permitir_cortos: bool = False,
+            emrp_mensual: float | None = None
     ) -> pd.Series:
         """
         Ejecuta la simulación histórica fuera de muestra (Out-of-Sample) para un modelo dado.
@@ -101,16 +104,29 @@ class BacktestEngine:
                 # Extraer únicamente los últimos `ventana_meses` cerrados hasta la fecha actual
                 hist_m = self.y_mensual.loc[:fecha].iloc[-ventana_meses:]
                 try:
-                    if modelo == 'RP':
-                        w_nuevo = self.optimizer.optimizar_risk_parity(datos_ventana=hist_m).values
-                    elif modelo == 'MinRisk':
-                        w_nuevo = self.optimizer.optimizar_min_risk(datos_ventana=hist_m).values
-                    elif modelo == 'BL' and P is not None and Q is not None:
-                        w_nuevo = self.optimizer.optimizar_black_litterman(P, Q, datos_ventana=hist_m).values
-                    else:
-                        w_nuevo = self.optimizer.optimizar_sharpe(datos_ventana=hist_m).values
+                    cov_prev = self.optimizer.method_cov
+                    if method_cov is not None:
+                        self.optimizer.method_cov = method_cov
+                    try:
+                        if modelo == 'RP':
+                            w_nuevo = self.optimizer.optimizar_risk_parity(
+                                datos_ventana=hist_m, method_cov=method_cov
+                            ).values
+                        elif modelo == 'MinRisk':
+                            w_nuevo = self.optimizer.optimizar_min_risk(
+                                datos_ventana=hist_m, permitir_cortos=permitir_cortos
+                            ).values
+                        elif modelo == 'BL' and P is not None and Q is not None:
+                            w_nuevo = self.optimizer.optimizar_black_litterman(
+                                P, Q, datos_ventana=hist_m, method_cov=method_cov, emrp_mensual=emrp_mensual
+                            ).values
+                        else:
+                            w_nuevo = self.optimizer.optimizar_sharpe(
+                                datos_ventana=hist_m, permitir_cortos=permitir_cortos
+                            ).values
+                    finally:
+                        self.optimizer.method_cov = cov_prev
                 except Exception:
-                    # Fallback: mantener pesos vigentes si el optimizador numérico no converge
                     w_nuevo = pesos_actuales
 
                 # Calcular rotación de cartera (turnover) y descontar costos de transacción

@@ -88,6 +88,28 @@ class StateManager:
     def limpiar_overlay(self):
         self.modal_placeholder.empty()
 
+    @staticmethod
+    def _defaults_opt_independientes() -> dict:
+        ventana_def = 0 if config.VENTANA_EST_MESES is None else int(config.VENTANA_EST_MESES)
+        emrp_pct_def = float(round(config.EMRP_ANUAL * 100.0, 2))
+        return {
+            # Max Sharpe
+            "ms_method_cov": "ledoit",
+            "ms_permitir_cortos": False,
+            "ms_ventana_meses": ventana_def,
+            # Min Risk
+            "mr_method_cov": "ledoit",
+            "mr_permitir_cortos": False,
+            "mr_ventana_meses": ventana_def,
+            # Risk Parity
+            "rp_method_cov": "ledoit",
+            "rp_ventana_meses": ventana_def,
+            # Black-Litterman
+            "bl_method_cov": "ledoit",
+            "bl_emrp_pct": emrp_pct_def,
+            "bl_ventana_meses": ventana_def,
+        }
+
     def inicializar_memoria(self):
         if "memoria_cargada" not in st.session_state:
             mem = self.cargar_memoria_csv()
@@ -99,14 +121,19 @@ class StateManager:
             st.session_state.capital_total_val = mem["capital_total"]
             st.session_state.riesgo_pct_val = mem["riesgo_pct_ui"]
             st.session_state.bl_views = mem["bl_views"]
+
+            for k, v in mem["opt_independientes"].items():
+                st.session_state[k] = v
+
             st.session_state.memoria_cargada = True
 
     def cargar_memoria_csv(self) -> dict:
+        opt_def = self._defaults_opt_independientes()
         defaults = {
             "lista_tickers": list(config.TICKERS),
-            "lista_candidatos": [t for t in ['GLD', 'XLP', 'XLU', 'TLT'] if t not in config.TICKERS],
+            "lista_candidatos": [t for t in ["GLD", "XLP", "XLU", "TLT"] if t not in config.TICKERS],
             "start_date": pd.to_datetime(config.START_DATE).date(),
-            "freq_reb": 3,
+            "freq_reb": int(config.FREQ_REBALANCEO),
             "costo_bps": int(config.COSTO_BPS),
             "capital_total": 100000,
             "riesgo_pct_ui": 1.0,
@@ -115,6 +142,7 @@ class StateManager:
                 {"tipo": "Absoluto", "activo_1": "MSFT", "activo_2": "-", "retorno": 14.0},
                 {"tipo": "Relativo", "activo_1": "AMD", "activo_2": "QCOM", "retorno": 5.0},
             ],
+            "opt_independientes": opt_def,
         }
         if not os.path.exists(self.ruta_csv):
             return defaults
@@ -126,6 +154,26 @@ class StateManager:
             cands_csv = [t.strip() for t in str(datos.get("candidatos_externos", "")).split(";") if t.strip()]
             views_raw = str(datos.get("bl_views_json", "[]"))
 
+            opt_csv_raw = datos.get("opt_independientes_json")
+            if opt_csv_raw and pd.notna(opt_csv_raw):
+                opt_loaded = {**opt_def, **json.loads(str(opt_csv_raw))}
+            else:
+                opt_loaded = dict(opt_def)
+
+            for m_key in ("ms_method_cov", "mr_method_cov", "rp_method_cov", "bl_method_cov"):
+                opt_loaded[m_key] = opt_loaded[m_key] if opt_loaded[m_key] in ("ledoit", "hist") else "ledoit"
+
+            opt_loaded["ms_permitir_cortos"] = bool(opt_loaded["ms_permitir_cortos"])
+            opt_loaded["mr_permitir_cortos"] = bool(opt_loaded["mr_permitir_cortos"])
+
+            for v_key in ("ms_ventana_meses", "mr_ventana_meses", "rp_ventana_meses", "bl_ventana_meses"):
+                val_v = int(float(opt_loaded.get(v_key, 0)))
+                opt_loaded[v_key] = max(0, min(120, val_v))
+
+            opt_loaded["bl_emrp_pct"] = max(
+                0.0, min(25.0, float(opt_loaded.get("bl_emrp_pct", opt_def["bl_emrp_pct"])))
+            )
+
             return {
                 "lista_tickers": tickers_csv if len(tickers_csv) >= 3 else defaults["lista_tickers"],
                 "lista_candidatos": cands_csv,
@@ -135,6 +183,7 @@ class StateManager:
                 "capital_total": int(float(datos.get("capital_total", defaults["capital_total"]))),
                 "riesgo_pct_ui": float(datos.get("riesgo_pct", defaults["riesgo_pct_ui"])),
                 "bl_views": json.loads(views_raw) if views_raw else [],
+                "opt_independientes": opt_loaded,
             }
         except Exception:
             return defaults
@@ -142,6 +191,8 @@ class StateManager:
     def guardar_memoria_csv(self, params: dict, views_bl: list[dict]):
         os.makedirs(os.path.dirname(self.ruta_csv), exist_ok=True)
         riesgo_pct_100 = round(float(params["riesgo_pct"]) * 100.0, 4)
+        opt_ind = params.get("opt_independientes", self._defaults_opt_independientes())
+
         registros = [
             {"Parametro": "ultima_actualizacion", "Valor": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
             {"Parametro": "tickers", "Valor": ";".join(params["tickers_sel"])},
@@ -152,6 +203,7 @@ class StateManager:
             {"Parametro": "capital_total", "Valor": int(params["capital_total"])},
             {"Parametro": "riesgo_pct", "Valor": riesgo_pct_100},
             {"Parametro": "bl_views_json", "Valor": json.dumps(views_bl, ensure_ascii=False)},
+            {"Parametro": "opt_independientes_json", "Valor": json.dumps(opt_ind, ensure_ascii=False)},
         ]
         pd.DataFrame(registros).to_csv(self.ruta_csv, index=False, encoding="utf-8")
 
@@ -160,3 +212,11 @@ class StateManager:
         st.session_state.costo_bps_val = params["costo_bps"]
         st.session_state.capital_total_val = params["capital_total"]
         st.session_state.riesgo_pct_val = riesgo_pct_100
+
+        for k, v in opt_ind.items():
+            if k in st.session_state and st.session_state[k] == v:
+                continue
+            try:
+                st.session_state[k] = v
+            except opt_ind:
+                st.session_state[f"_mem_{k}"] = v

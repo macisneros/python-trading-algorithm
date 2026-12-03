@@ -272,14 +272,16 @@ class TabRiesgoView:
 
         # 2. Matriz de Covarianza y Estabilidad Numérica (Benninga)
         st.subheader("Matriz de Covarianza y Estabilidad Numérica (Benninga)")
-        if isinstance(df_cov_diag, pd.DataFrame) and not df_cov_diag.empty:
-            st.dataframe(df_cov_diag, width="stretch")
-        else:
-            T_obs, N_act = self.y_mensual.shape
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Activos Analizados (N)", N_act)
-            c2.metric("Observaciones (T meses)", T_obs)
-            c3.metric("Ratio T / N", round(T_obs / max(N_act, 1), 2))
+        df_benninga = res_diag.get("diagnostico_benninga")
+        df_cov = res_diag.get("diagnostico_covarianza")
+
+        if df_benninga is not None and not df_benninga.empty:
+            st.markdown("**Diagnóstico de Covarianza (Benninga)**")
+            st.dataframe(df_benninga, width='stretch', hide_index=True)
+
+        if df_cov is not None and not df_cov.empty:
+            st.markdown("**Diagnóstico de Covarianza y Estabilidad**")
+            st.dataframe(df_cov, width='stretch', hide_index=True)
 
         # 3. Evolución Comparativa de Volatilidad Móvil Anualizada
         fig_vol_global = self._construir_figura_volatilidades(ventana=22)

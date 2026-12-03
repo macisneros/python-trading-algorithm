@@ -185,7 +185,7 @@ class TabRiesgoView:
             eje_x="Retorno Mensual (%)",
             color_barras="rgba(44, 160, 44, 0.70)",
             decimales=2,
-            nbins=32, # <-- Subido de 18 a 32 segmentos
+            nbins=32,
             recortar_outliers_eje=False,
         )
         fig_diaria = self._crear_figura_campana(
@@ -259,16 +259,21 @@ class TabRiesgoView:
 
     def render(self) -> dict:
         res_diag = UIDataService.generar_diagnosticos_cacheados(
-            tuple(self.tickers_sel), str(self.start_date), self.y_diario, self.y_mensual,
-            self.spy_diario, config.OUTPUT_DIR
+            tuple(self.tickers_sel),
+            str(self.start_date),
+            self.y_diario,
+            self.y_mensual,
+            self.spy_diario,
+            config.RF_ANUAL,
+            config.OUTPUT_DIR,
         )
         df_cov_diag = res_diag[0] if isinstance(res_diag, tuple) else res_diag
-        archivos_png = sorted(glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*.png"), recursive=True))
+        firma_img = f"{'_'.join(self.tickers_sel)}_{self.start_date}"
 
         # 1. Mapa de Rentabilidad vs. Riesgo Anualizado
         fig_rr = self._construir_figura_riesgo_retorno()
         with st.expander("📍 Mapa de Rentabilidad vs. Riesgo Anualizado", expanded=True):
-            st.plotly_chart(fig_rr, width="stretch")
+            st.plotly_chart(fig_rr, width="stretch", key=f"rr_{firma_img}")
 
         # 2. Matriz de Covarianza y Estabilidad Numérica (Benninga)
         st.subheader("Matriz de Covarianza y Estabilidad Numérica (Benninga)")
@@ -286,7 +291,7 @@ class TabRiesgoView:
         # 3. Evolución Comparativa de Volatilidad Móvil Anualizada
         fig_vol_global = self._construir_figura_volatilidades(ventana=22)
         with st.expander("🌊 Evolución Comparativa de Volatilidad Móvil Anualizada (Ventana 22d)", expanded=True):
-            st.plotly_chart(fig_vol_global, width="stretch")
+            st.plotly_chart(fig_vol_global, width="stretch", key=f"vol_{firma_img}")
 
         # 4. Clustermap Jerárquico (Ward) y Matriz de Correlación
         ruta_cluster = os.path.join(config.OUTPUT_DIR, "clusters_activos.png")
@@ -299,7 +304,7 @@ class TabRiesgoView:
                 else:
                     st.info("No se encontró `clusters_activos.png` en la carpeta de salida.")
             with col_corr:
-                st.plotly_chart(fig_corr, width="stretch")
+                st.plotly_chart(fig_corr, width="stretch", key=f"corr_{firma_img}")
 
         # 5. Distribución de Retornos (Campana Gaussiana) y Data Estadística por Activo
         with st.expander("📊 Distribución de Retornos (Campana Gaussiana) y Data Estadística por Activo", expanded=True):
@@ -322,7 +327,7 @@ class TabRiesgoView:
             fig_seleccionada = fig_mensual if es_mensual else fig_diaria
             col_tabla = "Retornos Mensuales" if es_mensual else "Retornos Diarios"
 
-            st.plotly_chart(fig_seleccionada, width="stretch")
+            st.plotly_chart(fig_seleccionada, width="stretch", key=f"hist_{activo_dist}_{frecuencia_dist}_{firma_img}")
             st.markdown(f"**Resumen Estadístico ({col_tabla}) — {activo_dist}**")
             st.dataframe(
                 tabla_detalle[["Métrica Estadística", col_tabla]],
@@ -331,10 +336,10 @@ class TabRiesgoView:
             )
 
         # 6. Diagnóstico de Riesgo Sistemático (Beta vs. R²)
-        archivos_betas = [
-            f for f in archivos_png
-            if "beta" in os.path.basename(f).lower()
-        ]
+        ruta_betas = os.path.join(config.OUTPUT_DIR, "diagnostico_beta_r2.png")
+        archivos_betas = [ruta_betas] if os.path.exists(ruta_betas) else sorted([
+            f for f in glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*beta*.png"), recursive=True)
+        ])
         with st.expander(f"📐 Diagnóstico de Riesgo Sistemático (Beta vs. R² contra {config.BENCHMARK})", expanded=True):
             if archivos_betas:
                 for ruta_b in archivos_betas:
@@ -343,10 +348,10 @@ class TabRiesgoView:
                 st.info("No se encontró el gráfico de Betas y R² en la carpeta de salida.")
 
         # 7. Incertidumbre de Estimación y No-Normalidad
-        archivos_inc = [
-            f for f in archivos_png
-            if "incertidumbre" in os.path.basename(f).lower()
-        ]
+        ruta_inc = os.path.join(config.OUTPUT_DIR, "incertidumbre_y_no_normalidad.png")
+        archivos_inc = [ruta_inc] if os.path.exists(ruta_inc) else sorted([
+            f for f in glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*incertidumbre*.png"), recursive=True)
+        ])
         with st.expander("🎯 Incertidumbre de Estimación (Error Estándar) y No-Normalidad", expanded=True):
             if archivos_inc:
                 for ruta_inc in archivos_inc:
@@ -355,10 +360,11 @@ class TabRiesgoView:
                 st.info("No se encontró el gráfico de incertidumbre de estimación en la carpeta de salida.")
 
         # 8. Diagnóstico Fundamental de Solvencia (Altman Z-Score)
-        archivos_zscore = [
-            f for f in archivos_png
+        ruta_zscore = os.path.join(config.OUTPUT_DIR, "altman_zscore_solvencia.png")
+        archivos_zscore = [ruta_zscore] if os.path.exists(ruta_zscore) else sorted([
+            f for f in glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*.png"), recursive=True)
             if any(k in os.path.basename(f).lower() for k in ["altman", "z_score", "zscore", "solvencia"])
-        ]
+        ])
         with st.expander("🏦 Diagnóstico Fundamental de Solvencia (Altman Z-Score)", expanded=True):
             if archivos_zscore:
                 for ruta_z in archivos_zscore:

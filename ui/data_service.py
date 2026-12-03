@@ -5,6 +5,7 @@ import streamlit as st
 import yfinance as yf
 from backtest_engine import BacktestEngine
 from portfolio_optimizer import PortfolioOptimizer
+from risk_diagnostics import RiskDiagnostics
 
 
 def _normalizar_ventana(val: int) -> int | None:
@@ -184,7 +185,7 @@ class UIDataService:
         return precios_m.pct_change().dropna(how="all")
 
     @staticmethod
-    @st.cache_data(ttl=3600, show_spinner="Calculando diagnósticos de riesgo...")
+    @st.cache_data(ttl=3600, show_spinner="Calculando diagnósticos de riesgo y actualizando gráficos...")
     def generar_diagnosticos_cacheados(
             tickers_tuple: tuple,
             start_str: str,
@@ -195,15 +196,26 @@ class UIDataService:
             output_dir: str = "outputs",
             ventana_meses: int | None = None,
     ):
-        """Calcula y cachea diagnósticos, matriz de covarianza y ambas tablas de estabilidad."""
+        """Calcula y cachea diagnósticos, matriz de covarianza y regenera los PNG diagnósticos."""
         cov_m = _y_m.cov()
         cov_a = cov_m * 12.0
         corr_m = _y_m.corr()
         vol_anual = _y_m.std() * np.sqrt(12.0)
         ret_anual = _y_m.mean() * 12.0
 
+        diag = RiskDiagnostics(y_diario=_y_d, y_mensual=_y_m, output_dir=output_dir)
+        res_completos = diag.ejecutar_diagnostico_completo(
+            benchmark_diario=_spy_d,
+            ventana_vol=22,
+            ventana_cov_meses=ventana_meses,
+            modo_rapido_ui=True,
+        )
+
         df_benninga = UIDataService._construir_tabla_diagnostico(_y_m, ventana_meses=ventana_meses)
-        df_covarianza = UIDataService._construir_tabla_diagnostico(_y_m, ventana_meses=ventana_meses)
+        df_covarianza = res_completos.get(
+            "covarianza",
+            UIDataService._construir_tabla_diagnostico(_y_m, ventana_meses=ventana_meses),
+        )
 
         return {
             "cov_mensual": cov_m,
@@ -216,6 +228,9 @@ class UIDataService:
             "output_dir": output_dir,
             "diagnostico_benninga": df_benninga,
             "diagnostico_covarianza": df_covarianza,
+            "regresion_mercado": res_completos.get("regresion_mercado"),
+            "incertidumbre": res_completos.get("incertidumbre"),
+            "altman_zscore": res_completos.get("altman_zscore"),
         }
 
     @staticmethod

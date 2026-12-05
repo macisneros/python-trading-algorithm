@@ -12,6 +12,7 @@ de decisión por modelo de portafolio.
 """
 
 import os
+import re
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
@@ -64,7 +65,8 @@ class TacticalTradeAdvisor:
             (high - close.shift(1)).abs(),
             (low - close.shift(1)).abs()
         ], axis=1).max(axis=1)
-        return float(tr.rolling(periodo).mean().iloc[-1])
+        atr_val = tr.rolling(periodo, min_periods=1).mean().iloc[-1]
+        return float(atr_val) if pd.notna(atr_val) else 0.0
 
     def _calcular_rsi(self, close: pd.Series, periodo: int = 14) -> float:
         """
@@ -78,10 +80,14 @@ class TacticalTradeAdvisor:
         Returns:
             float: Valor actual del RSI en escala de 0 a 100.
         """
-        delta = close.diff()
-        gain = delta.clip(lower=0).ewm(alpha=1 / periodo, adjust=False).mean().iloc[-1]
-        loss = (-delta.clip(upper=0)).ewm(alpha=1 / periodo, adjust=False).mean().iloc[-1]
-        return float(100 - (100 / (1 + (gain / loss)))) if loss != 0 else 50.0
+        delta = close.diff().dropna()
+        if delta.empty:
+            return 50.0
+        gain = float(delta.clip(lower=0).ewm(alpha=1 / periodo, adjust=False).mean().iloc[-1])
+        loss = float((-delta.clip(upper=0)).ewm(alpha=1 / periodo, adjust=False).mean().iloc[-1])
+        if loss == 0.0:
+            return 100.0 if gain > 0.0 else 50.0
+        return float(100.0 - (100.0 / (1.0 + (gain / loss))))
 
     def _calcular_adx(
         self,
@@ -123,13 +129,14 @@ class TacticalTradeAdvisor:
             (low - close.shift(1)).abs()
         ], axis=1).max(axis=1)
 
-        atr_s = tr.ewm(alpha=1 / periodo, adjust=False).mean()
-        plus_di = 100 * (plus_dm.ewm(alpha=1 / periodo, adjust=False).mean() / atr_s)
-        minus_di = 100 * (minus_dm.ewm(alpha=1 / periodo, adjust=False).mean() / atr_s)
+        atr_s = tr.ewm(alpha=1 / periodo, adjust=False).mean().replace(0.0, np.nan)
+        plus_di = (100 * (plus_dm.ewm(alpha=1 / periodo, adjust=False).mean() / atr_s)).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        minus_di = (100 * (minus_dm.ewm(alpha=1 / periodo, adjust=False).mean() / atr_s)).replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
         # Índice direccional (DX) y su media suavizada (ADX)
-        dx = (100 * (plus_di - minus_di).abs() / (plus_di + minus_di)).replace([np.inf, -np.inf], 0.0)
-        adx = dx.ewm(alpha=1 / periodo, adjust=False).mean()
+        denom_di = (plus_di + minus_di).replace(0.0, np.nan)
+        dx = (100 * (plus_di - minus_di).abs() / denom_di).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        adx = dx.ewm(alpha=1 / periodo, adjust=False).mean().fillna(0.0)
 
         return float(adx.iloc[-1]), float(plus_di.iloc[-1]), float(minus_di.iloc[-1])
 
@@ -161,27 +168,53 @@ class TacticalTradeAdvisor:
                 - cuadro_estrategias: Consenso de 6 estrategias de trading + Stop-Loss (2 ATR).
         """
         # Filtro de régimen general de mercado (SPY frente a su media de 200 sesiones)
-        spy_actual = float(spy_close.iloc[-1])
-        spy_sma200 = float(spy_close.rolling(200).mean().iloc[-1])
+        spy_clean = spy_close.dropna()
+        if spy_clean.empty:
+            raise ValueError("La serie del benchmark (SPY) no contiene precios válidos.")
+
+        spy_actual = float(spy_clean.iloc[-1])
+        spy_sma200 = float(spy_clean.rolling(200, min_periods=1).mean().iloc[-1])
         mercado_alcista = spy_actual > spy_sma200
-        ret_spy_3m = float(spy_close.iloc[-1] / spy_close.iloc[-63] - 1)
+        lookback_spy = min(63, len(spy_clean) - 1)
+        ret_spy_3m = (
+            float(spy_clean.iloc[-1] / spy_clean.iloc[-1 - lookback_spy] - 1)
+            if lookback_spy > 0 and float(spy_clean.iloc[-1 - lookback_spy]) > 0
+            else 0.0
+        )
 
         filas_indicadores = []
         filas_estrategias = []
 
         for ticker in pesos_framework.index:
-            close = precios_close[ticker].dropna()
-            high = precios_high[ticker].dropna()
-            low = precios_low[ticker].dropna()
+            if (
+                ticker not in precios_close.columns
+                or ticker not in precios_high.columns
+                or ticker not in precios_low.columns
+            ):
+                continue
+
+            ohlc_t = pd.concat([
+                precios_close[ticker].rename('close'),
+                precios_high[ticker].rename('high'),
+                precios_low[ticker].rename('low'),
+            ], axis=1).dropna()
+            if len(ohlc_t) < 2:
+                continue
+
+            close = ohlc_t['close']
+            high = ohlc_t['high']
+            low = ohlc_t['low']
 
             precio = float(close.iloc[-1])
             peso_obj = float(pesos_framework[ticker])
 
             # --- 1. FAMILIA DE TENDENCIA (Medias Móviles y ADX) ---
             ema_21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
-            sma_20 = float(close.rolling(20).mean().iloc[-1])
-            sma_50 = float(close.rolling(50).mean().iloc[-1])
-            sma_200 = float(close.rolling(200).mean().iloc[-1])
+            sma_20_s = close.rolling(20, min_periods=1).mean()
+            sma_50_s = close.rolling(50, min_periods=1).mean()
+            sma_20 = float(sma_20_s.iloc[-1])
+            sma_50 = float(sma_50_s.iloc[-1])
+            sma_200 = float(close.rolling(200, min_periods=1).mean().iloc[-1])
             adx_14, plus_di, minus_di = self._calcular_adx(high, low, close, 14)
 
             # --- 2. FAMILIA DE MOMENTUM (RSI, MACD y Fuerza Relativa 3M vs. SPY) ---
@@ -192,12 +225,18 @@ class TacticalTradeAdvisor:
             signal_line = macd_line.ewm(span=9, adjust=False).mean()
             macd_hist = float((macd_line - signal_line).iloc[-1])
 
-            ret_3m = float(close.iloc[-1] / close.iloc[-63] - 1)
+            lookback_t = min(63, len(close) - 1)
+            ret_3m = (
+                float(close.iloc[-1] / close.iloc[-1 - lookback_t] - 1)
+                if lookback_t > 0 and float(close.iloc[-1 - lookback_t]) > 0
+                else 0.0
+            )
             rs_spy = ret_3m - ret_spy_3m
 
             # --- 3. FAMILIA DE VOLATILIDAD (ATR y Bandas de Bollinger %B) ---
             atr_14 = self._calcular_atr(high, low, close, 14)
-            std_20 = float(close.rolling(20).std().iloc[-1])
+            std_20_val = close.rolling(20, min_periods=2).std().iloc[-1]
+            std_20 = float(std_20_val) if pd.notna(std_20_val) else 0.0
             bb_upper = sma_20 + 2 * std_20
             bb_lower = sma_20 - 2 * std_20
             bb_pct_b = (precio - bb_lower) / (bb_upper - bb_lower) if (bb_upper - bb_lower) > 0 else 0.5
@@ -206,7 +245,7 @@ class TacticalTradeAdvisor:
             if precios_volume is not None and ticker in precios_volume.columns:
                 vol = precios_volume[ticker].reindex(close.index).fillna(0)
                 obv = (np.sign(close.diff()).fillna(0) * vol).cumsum()
-                flujo_positivo = float(obv.iloc[-1]) > float(obv.rolling(20).mean().iloc[-1])
+                flujo_positivo = float(obv.iloc[-1]) > float(obv.rolling(20, min_periods=1).mean().iloc[-1])
                 etiqueta_flujo = "Acumulación (+)" if flujo_positivo else "Distribución (-)"
             else:
                 # Proxy institucional sin volumen: posición del cierre dentro del rango de 20 días
@@ -235,7 +274,7 @@ class TacticalTradeAdvisor:
 
             filas_indicadores.append({
                 "Ticker": ticker,
-                "Peso_BL": f"{peso_obj:.1%}",
+                "Peso_Modelo": f"{peso_obj:.1%}",
                 "Precio": round(precio, 2),
                 "SMA_50": round(sma_50, 2),
                 "SMA_200": round(sma_200, 2),
@@ -253,8 +292,8 @@ class TacticalTradeAdvisor:
             # EVALUACIÓN DE 6 ESTRATEGIAS DE ENTRADA (CUADRO 2)
             # =================================================================
             # E1: Cruce de Medias Móviles de corto/mediano plazo (SMA 20 vs SMA 50)
-            sma_20_prev = float(close.rolling(20).mean().iloc[-2])
-            sma_50_prev = float(close.rolling(50).mean().iloc[-2])
+            sma_20_prev = float(sma_20_s.iloc[-2])
+            sma_50_prev = float(sma_50_s.iloc[-2])
             if sma_20_prev <= sma_50_prev and sma_20 > sma_50:
                 e1_medias = "ENTRAR (Cruce Dorado)"
                 ok_1 = True
@@ -266,7 +305,8 @@ class TacticalTradeAdvisor:
                 ok_1 = False
 
             # E2: Ruptura de Canal Donchian de 20 sesiones (máximo previo de 20 días)
-            max_20d_prev = float(high.iloc[-21:-1].max())
+            prev_highs = high.iloc[-21:-1] if len(high) > 1 else high
+            max_20d_prev = float(prev_highs.max())
             if precio > max_20d_prev:
                 e2_ruptura = "ENTRAR (Ruptura 20D)"
                 ok_2 = True
@@ -289,7 +329,7 @@ class TacticalTradeAdvisor:
                 ok_3 = False
 
             # E4: Retroceso (Pullback) saludable hacia la EMA 21 dentro de tendencia alcista
-            dist_ema21 = (precio - ema_21) / ema_21
+            dist_ema21 = (precio - ema_21) / ema_21 if ema_21 > 0 else 0.0
             if precio > sma_50 and -0.015 <= dist_ema21 <= 0.025 and rsi_14 < 65:
                 e4_pullback = "ENTRAR (Apoyo en EMA21)"
                 ok_4 = True
@@ -329,6 +369,18 @@ class TacticalTradeAdvisor:
             else:
                 consenso = f"NO ENTRAR ({total_ok}/6 estrategias)"
 
+            # Dimensionamiento operativo combinando peso del modelo y presupuesto de riesgo por trade (2 ATR)
+            stop_loss = round(max(precio - 2.0 * atr_14, 0.0), 2)
+            capital_objetivo = max(peso_obj, 0.0) * self.capital_total
+            riesgo_max_usd = self.capital_total * self.riesgo_por_trade
+            riesgo_por_accion = max(precio - stop_loss, 0.0)
+            if capital_objetivo > 0 and precio > 0 and riesgo_por_accion > 0:
+                acciones_por_peso = capital_objetivo / precio
+                acciones_por_riesgo = riesgo_max_usd / riesgo_por_accion
+                acciones_sugeridas = int(max(0, np.floor(min(acciones_por_peso, acciones_por_riesgo))))
+            else:
+                acciones_sugeridas = 0
+
             filas_estrategias.append({
                 "Ticker": ticker,
                 "E1_Cruce_Medias": e1_medias,
@@ -337,7 +389,9 @@ class TacticalTradeAdvisor:
                 "E4_Pullback_EMA21": e4_pullback,
                 "E5_Fuerza_ADX": e5_adx,
                 "E6_Bollinger_Flujo": e6_bb,
-                "Stop_Loss_2ATR": round(precio - 2 * atr_14, 2),
+                "Stop_Loss_2ATR": stop_loss,
+                "Capital_Obj ($)": round(capital_objetivo, 2),
+                "Acciones_Sugeridas": acciones_sugeridas,
                 "Consenso_Final": consenso,
             })
 
@@ -350,7 +404,7 @@ class TacticalTradeAdvisor:
         pesos_modelo: pd.Series,
         nombre_modelo: str,
         output_dir: str = 'outputs'
-    ) -> None:
+    ) -> str | None:
         """
         Genera un tablero visual ejecutivo de 2 paneles por modelo de optimización
         en `outputs/tableros_decision/tablero_decision_<modelo>.png`:
@@ -366,12 +420,20 @@ class TacticalTradeAdvisor:
             pesos_modelo (pd.Series): Ponderaciones del modelo evaluado.
             nombre_modelo (str): Etiqueta del modelo (ej. 'Black_Litterman', 'Risk_Parity').
             output_dir (str, optional): Directorio raíz de salida. Por defecto es 'outputs'.
+
+        Returns:
+            str | None: Ruta del archivo PNG guardado, o None si no hay datos para graficar.
         """
+        if cuadro_indicadores is None or cuadro_indicadores.empty or cuadro_estrategias is None or cuadro_estrategias.empty:
+            return None
+
         carpeta_tableros = os.path.join(output_dir, 'tableros_decision')
         os.makedirs(carpeta_tableros, exist_ok=True)
 
         # Unir cuadros técnicos y asignar capital teórico según el peso del modelo
         df_merge = pd.merge(cuadro_indicadores, cuadro_estrategias, on='Ticker')
+        if df_merge.empty:
+            return None
         df_merge['Capital_USD'] = df_merge['Ticker'].map(
             lambda t: float(pesos_modelo.get(t, 0.0)) * self.capital_total
         )
@@ -402,7 +464,8 @@ class TacticalTradeAdvisor:
             est_rs = 1 if rs_val > 0 else -1
 
             flujo_str = str(r['Flujo'])
-            est_flujo = 1 if ('Acumulación' in flujo_str or any(f"{p}%" in flujo_str for p in range(60, 101))) else -1
+            m_pct = re.search(r"(-?\d+(?:\.\d+)?)%", flujo_str)
+            est_flujo = 1 if ('Acumulación' in flujo_str or (m_pct is not None and float(m_pct.group(1)) > 60.0)) else -1
 
             # Extraer número de estrategias activas del Cuadro 2 (0 a 6)
             est_ok = int(r['Consenso_Final'].split('(')[1].split('/')[0])
@@ -444,7 +507,10 @@ class TacticalTradeAdvisor:
             else:
                 colores.append('#7f7f7f')
 
-        tamanos = [max(140, (c / self.capital_total) * 2600) for c in df_merge['Capital_USD']]
+        tamanos = [
+            max(140, (abs(c) / self.capital_total) * 2600) if self.capital_total > 0 else 140
+            for c in df_merge['Capital_USD']
+        ]
         ax1.scatter(
             df_merge['Score_Integral'], df_merge['Capital_USD'],
             s=tamanos, c=colores, edgecolors='black', linewidths=1.2, alpha=0.85, zorder=4
@@ -470,7 +536,13 @@ class TacticalTradeAdvisor:
         ]
         ax1.set_xlim(-0.5, 10.6)
         ax1.set_xticks(range(0, 11))
-        ax1.set_ylim(-self.capital_total * 0.04, max(df_merge['Capital_USD'].max() * 1.22, self.capital_total * 0.15))
+        cap_min = float(df_merge['Capital_USD'].min())
+        cap_max = float(df_merge['Capital_USD'].max())
+        y_inf = min(-self.capital_total * 0.04, cap_min * 1.22)
+        y_sup = max(cap_max * 1.22, self.capital_total * 0.15)
+        ax1.set_ylim(y_inf, y_sup)
+        if cap_min < 0:
+            ax1.axhline(0, color='#555555', linestyle=':', linewidth=1.0)
         ax1.yaxis.set_major_formatter('${x:,.0f}')
         ax1.set_xlabel('Score Técnico Integral (Indicadores + Estrategias, 0 a 10)')
         ax1.set_ylabel('Capital Objetivo Asignado ($ USD)')
@@ -508,6 +580,8 @@ class TacticalTradeAdvisor:
             fontsize=13, fontweight='bold'
         )
         fig.tight_layout()
-        nombre_archivo = f"tablero_decision_{nombre_modelo.lower()}.png"
-        fig.savefig(os.path.join(carpeta_tableros, nombre_archivo), dpi=300)
+        nombre_archivo = f"tablero_decision_{nombre_modelo.lower().replace(' ', '_')}.png"
+        ruta_salida = os.path.join(carpeta_tableros, nombre_archivo)
+        fig.savefig(ruta_salida, dpi=300)
         plt.close(fig)
+        return ruta_salida

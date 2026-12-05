@@ -131,7 +131,7 @@ class StateManager:
         opt_def = self._defaults_opt_independientes()
         defaults = {
             "lista_tickers": list(config.TICKERS),
-            "lista_candidatos": [t for t in ["GLD", "XLP", "XLU", "TLT"] if t not in config.TICKERS],
+            "lista_candidatos": [t for t in config.CANDIDATOS_EXTERNOS if t not in config.TICKERS],
             "start_date": pd.to_datetime(config.START_DATE).date(),
             "freq_reb": int(config.FREQ_REBALANCEO),
             "costo_bps": int(config.COSTO_BPS),
@@ -148,23 +148,37 @@ class StateManager:
             return defaults
 
         try:
-            df_mem = pd.read_csv(self.ruta_csv, index_col="Parametro")
+            df_mem = pd.read_csv(self.ruta_csv, index_col="Parametro", keep_default_na=False)
             datos = df_mem["Valor"].to_dict()
-            tickers_csv = [t.strip() for t in str(datos.get("tickers", "")).split(";") if t.strip()]
-            cands_csv = [t.strip() for t in str(datos.get("candidatos_externos", "")).split(";") if t.strip()]
-            views_raw = str(datos.get("bl_views_json", "[]"))
+            tickers_raw = str(datos.get("tickers", "")).strip()
+            cands_raw = str(datos.get("candidatos_externos", "")).strip()
+            tickers_csv = [t.strip() for t in tickers_raw.split(";") if t.strip() and t.strip().lower() != "nan"]
+            cands_csv = [t.strip() for t in cands_raw.split(";") if t.strip() and t.strip().lower() != "nan"]
 
-            opt_csv_raw = datos.get("opt_independientes_json")
-            if opt_csv_raw and pd.notna(opt_csv_raw):
-                opt_loaded = {**opt_def, **json.loads(str(opt_csv_raw))}
+            views_raw = str(datos.get("bl_views_json", "")).strip()
+            views_loaded = []
+            if views_raw and views_raw.lower() != "nan":
+                parsed_views = json.loads(views_raw)
+                if isinstance(parsed_views, list):
+                    views_loaded = [v for v in parsed_views if isinstance(v, dict)]
+
+            opt_csv_raw = str(datos.get("opt_independientes_json", "")).strip()
+            if opt_csv_raw and opt_csv_raw.lower() != "nan":
+                parsed_opt = json.loads(opt_csv_raw)
+                opt_loaded = {**opt_def, **(parsed_opt if isinstance(parsed_opt, dict) else {})}
             else:
                 opt_loaded = dict(opt_def)
 
             for m_key in ("ms_method_cov", "mr_method_cov", "rp_method_cov", "bl_method_cov"):
                 opt_loaded[m_key] = opt_loaded[m_key] if opt_loaded[m_key] in ("ledoit", "hist") else "ledoit"
 
-            opt_loaded["ms_permitir_cortos"] = bool(opt_loaded["ms_permitir_cortos"])
-            opt_loaded["mr_permitir_cortos"] = bool(opt_loaded["mr_permitir_cortos"])
+            def _to_bool(val) -> bool:
+                if isinstance(val, str):
+                    return val.strip().lower() in ("true", "1", "yes", "si", "sí")
+                return bool(val)
+
+            opt_loaded["ms_permitir_cortos"] = _to_bool(opt_loaded["ms_permitir_cortos"])
+            opt_loaded["mr_permitir_cortos"] = _to_bool(opt_loaded["mr_permitir_cortos"])
 
             for v_key in ("ms_ventana_meses", "mr_ventana_meses", "rp_ventana_meses", "bl_ventana_meses"):
                 val_v = int(float(opt_loaded.get(v_key, 0)))
@@ -174,15 +188,24 @@ class StateManager:
                 0.0, min(25.0, float(opt_loaded.get("bl_emrp_pct", opt_def["bl_emrp_pct"])))
             )
 
+            freq_val = int(float(datos.get("freq_reb_meses") or defaults["freq_reb"]))
+            if freq_val not in (1, 3, 6, 12):
+                freq_val = defaults["freq_reb"]
+
+            costo_val = max(0, min(30, int(float(datos.get("costo_bps") or defaults["costo_bps"]))))
+            capital_val = max(1000, int(float(datos.get("capital_total") or defaults["capital_total"])))
+            riesgo_val = max(0.5, min(5.0, float(datos.get("riesgo_pct") or defaults["riesgo_pct_ui"])))
+            start_raw = str(datos.get("start_date", "")).strip() or config.START_DATE
+
             return {
                 "lista_tickers": tickers_csv if len(tickers_csv) >= 3 else defaults["lista_tickers"],
                 "lista_candidatos": cands_csv,
-                "start_date": pd.to_datetime(datos.get("start_date", config.START_DATE)).date(),
-                "freq_reb": int(float(datos.get("freq_reb_meses", defaults["freq_reb"]))),
-                "costo_bps": int(float(datos.get("costo_bps", defaults["costo_bps"]))),
-                "capital_total": int(float(datos.get("capital_total", defaults["capital_total"]))),
-                "riesgo_pct_ui": float(datos.get("riesgo_pct", defaults["riesgo_pct_ui"])),
-                "bl_views": json.loads(views_raw) if views_raw else [],
+                "start_date": pd.to_datetime(start_raw).date(),
+                "freq_reb": freq_val,
+                "costo_bps": costo_val,
+                "capital_total": capital_val,
+                "riesgo_pct_ui": riesgo_val,
+                "bl_views": views_loaded,
                 "opt_independientes": opt_loaded,
             }
         except Exception:
@@ -218,5 +241,5 @@ class StateManager:
                 continue
             try:
                 st.session_state[k] = v
-            except opt_ind:
+            except Exception:
                 st.session_state[f"_mem_{k}"] = v

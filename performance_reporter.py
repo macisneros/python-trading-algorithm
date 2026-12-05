@@ -66,37 +66,52 @@ class PerformanceReporter:
                 Alpha de Jensen (%), Tracking Error (%) e Information Ratio.
         """
         # Unir todas las estrategias y el benchmark sobre el mismo calendario bursátil
-        df_all = pd.DataFrame(self.estrategias).join(self.benchmark, how='inner').dropna()
+        estrategias_limpias = {k: v for k, v in self.estrategias.items() if k != 'SPY'}
+        df_all = pd.DataFrame(estrategias_limpias).join(self.benchmark, how='inner').dropna()
+        if df_all.empty:
+            return pd.DataFrame(columns=[
+                'CAGR (%)', 'Volatilidad (%)', 'Sharpe_Ratio', 'Sortino_Ratio',
+                'Max_Drawdown (%)', 'Beta_vs_SPY', 'Alpha_Jensen (%)',
+                'Tracking_Error (%)', 'Information_Ratio'
+            ])
+
         mkt = df_all['SPY']
         rf_diaria = self.rf_anual / 252
+        total_mkt = float((1 + mkt).prod())
+        cagr_mkt = (total_mkt ** (252 / len(mkt)) - 1) if total_mkt > 0 else -1.0
+        mkt_valido = len(mkt) >= 2 and float(mkt.std()) > 0
 
         filas = []
         for col in df_all.columns:
             r = df_all[col]
 
             # Retorno anualizado compuesto (CAGR) y volatilidad anualizada total
-            cagr = (1 + r).prod() ** (252 / len(r)) - 1
-            vol = r.std() * np.sqrt(252)
-            sharpe = (cagr - self.rf_anual) / vol if vol > 0 else 0
+            total_growth = float((1 + r).prod())
+            cagr = (total_growth ** (252 / len(r)) - 1) if total_growth > 0 else -1.0
+            vol = float(r.std() * np.sqrt(252)) if len(r) >= 2 else 0.0
+            sharpe = (cagr - self.rf_anual) / vol if vol > 0 else 0.0
 
-            # Desviación a la baja (downside deviation) para el Ratio de Sortino:
-            # penaliza únicamente las caídas por debajo de la tasa libre de riesgo diaria
-            downside = r[r < rf_diaria]
-            downside_vol = downside.std() * np.sqrt(252) if len(downside) > 0 else vol
-            sortino = (cagr - self.rf_anual) / downside_vol if downside_vol > 0 else 0
+            # Desviación a la baja (downside deviation / semi-desviación bajo MAR = rf_diaria):
+            # promedia el déficit cuadrático sobre el total de observaciones N (Sortino & Price)
+            downside_diff = np.minimum(r.values - rf_diaria, 0.0)
+            downside_vol = float(np.sqrt(np.mean(downside_diff ** 2)) * np.sqrt(252))
+            sortino = (cagr - self.rf_anual) / downside_vol if downside_vol > 0 else 0.0
 
             # Caída máxima desde un pico histórico hasta un valle posterior (Max Drawdown)
             cum = (1 + r).cumprod()
-            dd = (cum / cum.cummax()) - 1
-            max_dd = dd.min()
+            cum_max = cum.cummax()
+            dd = np.where(cum_max > 0, (cum / cum_max) - 1, -1.0)
+            max_dd = float(np.min(dd))
 
             # Métricas relativas al mercado (CAPM / SML y Gestión Activa)
             if col == 'SPY':
                 beta, alpha_anual, te, ir = 1.0, 0.0, 0.0, 0.0
             else:
                 # Regresión lineal de los retornos de la cartera contra el mercado para obtener Beta
-                beta, intercept, _, _, _ = stats.linregress(mkt, r)
-                cagr_mkt = ((1 + mkt).prod() ** (252 / len(mkt)) - 1)
+                if mkt_valido:
+                    beta, _, _, _, _ = stats.linregress(mkt, r)
+                else:
+                    beta = 0.0
 
                 # Alpha de Jensen ex-post: exceso de retorno sobre lo exigido por el CAPM
                 alpha_anual = cagr - (self.rf_anual + beta * (cagr_mkt - self.rf_anual))
@@ -104,8 +119,8 @@ class PerformanceReporter:
                 # Tracking Error (volatilidad del diferencial de retornos frente al SPY)
                 # e Information Ratio (retorno activo generado por unidad de Tracking Error)
                 diff = r - mkt
-                te = diff.std() * np.sqrt(252)
-                ir = (cagr - cagr_mkt) / te if te > 0 else 0
+                te = float(diff.std() * np.sqrt(252)) if len(diff) >= 2 else 0.0
+                ir = (cagr - cagr_mkt) / te if te > 0 else 0.0
 
             filas.append({
                 'Estrategia': col,
@@ -114,7 +129,7 @@ class PerformanceReporter:
                 'Sharpe_Ratio': round(sharpe, 3),
                 'Sortino_Ratio': round(sortino, 3),
                 'Max_Drawdown (%)': round(max_dd * 100, 2),
-                'Beta_vs_SPY': round(beta, 3),
+                'Beta_vs_SPY': round(float(beta), 3),
                 'Alpha_Jensen (%)': round(alpha_anual * 100, 2),
                 'Tracking_Error (%)': round(te * 100, 2),
                 'Information_Ratio': round(ir, 3)
@@ -131,54 +146,62 @@ class PerformanceReporter:
         Args:
             df_metricas (pd.DataFrame): Tabla generada por `calcular_metricas_completas()`.
         """
+        if df_metricas is None or df_metricas.empty or 'SPY' not in df_metricas.index:
+            return
+
         cagr_spy = df_metricas.loc['SPY', 'CAGR (%)'] / 100.0
-        betas_grid = np.linspace(0, max(1.5, df_metricas['Beta_vs_SPY'].max() + 0.15), 100)
+        beta_min = min(0.0, float(df_metricas['Beta_vs_SPY'].min()) - 0.15)
+        beta_max = max(1.5, float(df_metricas['Beta_vs_SPY'].max()) + 0.15)
+        betas_grid = np.linspace(beta_min, beta_max, 100)
         sml_y = (self.rf_anual + betas_grid * (cagr_spy - self.rf_anual)) * 100
 
-        plt.figure(figsize=(9, 6))
-        plt.plot(betas_grid, sml_y, linestyle='--', color='gray', label='Security Market Line (SML)')
-        plt.scatter([0], [self.rf_anual * 100], color='black', zorder=5, label=f'Tasa Libre de Riesgo ({self.rf_anual:.1%})')
+        fig, ax = plt.subplots(figsize=(9, 6))
+        ax.plot(betas_grid, sml_y, linestyle='--', color='gray', label='Security Market Line (SML)')
+        ax.scatter([0], [self.rf_anual * 100], color='black', zorder=5, label=f'Tasa Libre de Riesgo ({self.rf_anual:.1%})')
 
         # Graficar cada estrategia y anotar su Alpha de Jensen realizado
         for nombre, fila in df_metricas.iterrows():
             color = '#d62728' if nombre == 'SPY' else '#1f77b4'
-            plt.scatter(fila['Beta_vs_SPY'], fila['CAGR (%)'], s=90, color=color, zorder=6)
-            plt.annotate(
+            ax.scatter(fila['Beta_vs_SPY'], fila['CAGR (%)'], s=90, color=color, zorder=6)
+            ax.annotate(
                 f" {nombre}\n (α: {fila['Alpha_Jensen (%)']:+.2f}%)",
                 (fila['Beta_vs_SPY'], fila['CAGR (%)']),
                 fontsize=9
             )
 
-        plt.title('Evaluación de Eficiencia Ex-Post: Security Market Line (SML)')
-        plt.xlabel('Riesgo Sistemático (Beta vs. SPY)')
-        plt.ylabel('Retorno Anualizado Realizado - CAGR (%)')
-        plt.grid(alpha=0.3)
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.output_dir, 'security_market_line.png'), dpi=300)
-        plt.close()
+        ax.set_title('Evaluación de Eficiencia Ex-Post: Security Market Line (SML)')
+        ax.set_xlabel('Riesgo Sistemático (Beta vs. SPY)')
+        ax.set_ylabel('Retorno Anualizado Realizado - CAGR (%)')
+        ax.grid(alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'security_market_line.png'), dpi=300)
+        plt.close(fig)
 
     def graficar_curva_capital(self) -> None:
         """
         Grafica el crecimiento acumulado de $1.00 invertido (curva de equidad)
         para todas las estrategias frente al índice de referencia (SPY).
         """
-        df_all = pd.DataFrame(self.estrategias).join(self.benchmark, how='inner').dropna()
+        estrategias_limpias = {k: v for k, v in self.estrategias.items() if k != 'SPY'}
+        df_all = pd.DataFrame(estrategias_limpias).join(self.benchmark, how='inner').dropna()
+        if df_all.empty:
+            return
         curvas = (1 + df_all).cumprod()
 
-        plt.figure(figsize=(10, 5))
+        fig, ax = plt.subplots(figsize=(10, 5))
         for col in curvas.columns:
             estilo = '--' if col == 'SPY' else '-'
             grosor = 2.2 if col != 'SPY' else 1.8
-            plt.plot(curvas.index, curvas[col], linestyle=estilo, linewidth=grosor, label=col)
+            ax.plot(curvas.index, curvas[col], linestyle=estilo, linewidth=grosor, label=col)
 
-        plt.title('Evolución del Capital Acumulado Out-of-Sample (Base = 1.0)')
-        plt.ylabel('Valor del Portafolio')
-        plt.grid(alpha=0.3)
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.output_dir, 'curva_capital_backtest.png'), dpi=300)
-        plt.close()
+        ax.set_title('Evolución del Capital Acumulado Out-of-Sample (Base = 1.0)')
+        ax.set_ylabel('Valor del Portafolio')
+        ax.grid(alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'curva_capital_backtest.png'), dpi=300)
+        plt.close(fig)
 
     def calcular_beneficio_diversificacion(
         self,
@@ -206,9 +229,9 @@ class PerformanceReporter:
         filas = []
 
         for modelo in pesos_modelos.columns:
-            w = pesos_modelos[modelo].values
-            vol_ponderada = float(np.dot(w, vols_ind.values))
-            vol_portafolio = float(np.sqrt(w.T @ cov_anual.values @ w))
+            w = pesos_modelos[modelo].reindex(y_diario.columns).fillna(0.0).values
+            vol_ponderada = float(np.dot(np.abs(w), vols_ind.values))
+            vol_portafolio = float(np.sqrt(max(float(w.T @ cov_anual.values @ w), 0.0)))
             vol_eliminada = 1.0 - (vol_portafolio / vol_ponderada) if vol_ponderada > 0 else 0.0
 
             filas.append({
@@ -224,7 +247,7 @@ class PerformanceReporter:
         self,
         y_diario: pd.DataFrame = None,
         pesos_modelos: pd.DataFrame = None
-    ) -> None:
+    ) -> pd.DataFrame:
         """
         Orquesta la generación de todos los entregables de desempeño: exporta las tablas
         a 'resultados_backtesting.xlsx' y guarda las gráficas PNG en `self.output_dir`.
@@ -234,6 +257,9 @@ class PerformanceReporter:
                 de diversificación. Por defecto es None.
             pesos_modelos (pd.DataFrame, optional): Pesos de los modelos estáticos para
                 calcular el beneficio de diversificación. Por defecto es None.
+
+        Returns:
+            pd.DataFrame: Tabla de métricas de desempeño calculadas.
         """
         df_metricas = self.calcular_metricas_completas()
         self.graficar_curva_capital()
@@ -245,3 +271,4 @@ class PerformanceReporter:
             if y_diario is not None and pesos_modelos is not None:
                 df_div = self.calcular_beneficio_diversificacion(y_diario, pesos_modelos)
                 df_div.to_excel(writer, sheet_name='Beneficio_Diversificacion')
+        return df_metricas

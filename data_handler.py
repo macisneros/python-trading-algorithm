@@ -42,23 +42,50 @@ class DataHandler:
         Descarga precios de cierre ajustados desde Yahoo Finance y alinea el calendario
         bursátil eliminando fechas con valores faltantes (NaN).
         """
-        # Combinar universo de activos y benchmark en una sola consulta
-        todos = self.tickers + [self.benchmark]
+        # Combinar universo de activos y benchmark sin duplicados en una sola consulta
+        tickers_unicos = list(dict.fromkeys(self.tickers))
+        todos = list(dict.fromkeys(tickers_unicos + [self.benchmark]))
 
-        raw = yf.download(
+        data = yf.download(
             todos,
             start=self.start_date,
             auto_adjust=True,
             progress=False,
             threads=False  # <-- Evita el Segmentation Fault en macOS / Python 3.15
-        )['Close']
+        )
+        if data is None or data.empty:
+            raise ValueError("No se recibieron datos históricos desde Yahoo Finance.")
 
-        # Eliminar filas con datos incompletos para garantizar matrices de covarianza válidas
-        raw = raw.dropna()
+        if isinstance(data.columns, pd.MultiIndex):
+            if 'Close' in data.columns.get_level_values(0):
+                raw = data['Close']
+            else:
+                raw = data.xs('Close', axis=1, level=1)
+        elif 'Close' in data.columns:
+            raw = data[['Close']].rename(columns={'Close': todos[0]})
+        else:
+            raw = data
 
-        # Separar los precios de las acciones del índice de referencia
-        self.precios = raw[self.tickers]
-        self.precio_benchmark = raw[self.benchmark]
+        if isinstance(raw, pd.Series):
+            raw = raw.to_frame(name=todos[0])
+
+        # Eliminar columnas completamente vacías antes de alinear el calendario al benchmark
+        raw = raw.dropna(axis=1, how='all')
+        if self.benchmark not in raw.columns:
+            raise ValueError(f"No se encontraron datos históricos para el benchmark '{self.benchmark}'.")
+
+        bench_valid = raw[self.benchmark].dropna()
+        raw = raw.loc[bench_valid.index]
+
+        tickers_validos = [t for t in tickers_unicos if t in raw.columns]
+        if not tickers_validos:
+            raise ValueError("Ninguno de los tickers solicitados contiene datos históricos válidos.")
+
+        # Alinear filas completas sobre los días bursátiles del benchmark
+        raw_alineado = raw[list(dict.fromkeys(tickers_validos + [self.benchmark]))].ffill().dropna()
+        self.tickers = tickers_validos
+        self.precios = raw_alineado[tickers_validos]
+        self.precio_benchmark = raw_alineado[self.benchmark]
 
     def obtener_retornos_diarios(self) -> tuple[pd.DataFrame, pd.Series]:
         """
@@ -108,10 +135,23 @@ class DataHandler:
                 tk = yf.Ticker(ticker)
                 bs = tk.balance_sheet
                 inc = tk.income_stmt
-                mkt_cap = tk.fast_info.get('marketCap', np.nan)
+                mkt_cap = np.nan
+                try:
+                    fi = tk.fast_info
+                    if fi is not None:
+                        mkt_cap = fi.get('marketCap', np.nan)
+                        if pd.isna(mkt_cap):
+                            mkt_cap = fi.get('market_cap', np.nan)
+                except Exception:
+                    mkt_cap = np.nan
+                if pd.isna(mkt_cap):
+                    try:
+                        mkt_cap = (tk.info or {}).get('marketCap', np.nan)
+                    except Exception:
+                        mkt_cap = np.nan
 
                 # Omitir el activo si Yahoo Finance no dispone de estados financieros
-                if bs.empty or inc.empty:
+                if bs is None or inc is None or bs.empty or inc.empty:
                     continue
 
                 # Seleccionar la primera columna, que corresponde al último reporte anual disponible
@@ -135,11 +175,8 @@ class DataHandler:
                 ventas = _extraer(inc_rec, ['Total Revenue', 'Operating Revenue'])
 
                 # Calcular Capital de Trabajo explícitamente si no viene reportado como partida directa
-                working_capital = (
-                    _extraer(bs_rec, ['Working Capital'])
-                    if pd.notna(_extraer(bs_rec, ['Working Capital']))
-                    else (activos_corr - pasivos_corr)
-                )
+                wc_directo = _extraer(bs_rec, ['Working Capital'])
+                working_capital = wc_directo if pd.notna(wc_directo) else (activos_corr - pasivos_corr)
 
                 registros.append({
                     'Ticker': ticker,
@@ -153,5 +190,11 @@ class DataHandler:
                 })
             except Exception as e:
                 print(f"Advertencia: No se pudieron extraer fundamentales de {ticker}: {e}")
+
+        if not registros:
+            return pd.DataFrame(columns=[
+                'Working_Capital', 'Total_Assets', 'Retained_Earnings',
+                'EBIT', 'Market_Cap', 'Total_Liabilities', 'Revenue'
+            ]).rename_axis('Ticker')
 
         return pd.DataFrame(registros).set_index('Ticker')

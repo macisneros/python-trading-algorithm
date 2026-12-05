@@ -2,19 +2,40 @@ import copy
 import io
 import os
 from datetime import datetime
+import numpy as np
 import pandas as pd
 import plotly.express as px
 from fpdf import FPDF
 from PIL import Image
 
 
+_REEMPLAZOS_UNICODE = (
+    ("—", "-"),
+    ("–", "-"),
+    ("→", "->"),
+    ("•", "-"),
+    ("Δ", "Delta "),
+    ("α", "alpha"),
+    ("β", "beta"),
+    ("≥", ">="),
+    ("≤", "<="),
+    ("✅", "[OK]"),
+    ("❌", "[NO]"),
+    ("⚠️", "[!]"),
+    ("⚠", "[!]"),
+)
+
+
 def _limpiar_texto(texto: str) -> str:
-    """Elimina emojis o caracteres fuera de Latin-1 para compatibilidad nativa con FPDF."""
-    return str(texto).encode("latin-1", "ignore").decode("latin-1").strip()
+    """Normaliza símbolos Unicode comunes y elimina caracteres fuera de Latin-1 para FPDF."""
+    s = str(texto)
+    for origen, destino in _REEMPLAZOS_UNICODE:
+        s = s.replace(origen, destino)
+    return s.encode("latin-1", "ignore").decode("latin-1").strip()
 
 
-def _normalizar_imagen_rapida(img_bytes: bytes) -> io.BytesIO:
-    """Convierte PNG/RGBA a JPEG RGB en memoria para evitar la descompresión lenta de canal alfa en FPDF."""
+def _normalizar_imagen_con_tamano(img_bytes: bytes) -> tuple[io.BytesIO, tuple[int, int]]:
+    """Convierte PNG/RGBA a JPEG RGB en memoria y devuelve el buffer junto a (ancho_px, alto_px)."""
     img = Image.open(io.BytesIO(img_bytes))
     if img.mode in ("RGBA", "LA", "P"):
         fondo = Image.new("RGB", img.size, (255, 255, 255))
@@ -24,9 +45,16 @@ def _normalizar_imagen_rapida(img_bytes: bytes) -> io.BytesIO:
         img = fondo
     elif img.mode != "RGB":
         img = img.convert("RGB")
+    tamano = img.size
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=88, optimize=False)
     buf.seek(0)
+    return buf, tamano
+
+
+def _normalizar_imagen_rapida(img_bytes: bytes) -> io.BytesIO:
+    """Convierte PNG/RGBA a JPEG RGB en memoria para evitar la descompresión lenta de canal alfa en FPDF."""
+    buf, _ = _normalizar_imagen_con_tamano(img_bytes)
     return buf
 
 
@@ -60,6 +88,14 @@ class QuantReportPDF(FPDF):
         self.cell(0, 7, _limpiar_texto(texto), new_x="LMARGIN", new_y="NEXT")
         self.ln(1)
 
+    def _dividir_lineas(self, ancho: float, line_h: float, texto: str) -> list[str]:
+        """Calcula las líneas envueltas de una celda con compatibilidad entre versiones de fpdf2."""
+        try:
+            lineas = self.multi_cell(ancho, line_h, texto, dry_run=True, output="LINES")
+        except TypeError:
+            lineas = self.multi_cell(ancho, line_h, texto, split_only=True)
+        return lineas if lineas else [""]
+
     def agregar_tabla_df(self, df: pd.DataFrame, max_cols: int = 12):
         """Renderiza DataFrames con ajuste de texto multilínea y alturas dinámicas para evitar desbordes."""
         if df is None or df.empty:
@@ -75,10 +111,12 @@ class QuantReportPDF(FPDF):
 
         pesos_ancho = []
         for idx_c, col_name in enumerate(df_show.columns):
-            max_len_col = max(
-                len(str(col_name)),
-                df_show.iloc[:, idx_c].astype(str).map(len).max() if len(df_show) > 0 else 5
+            max_cell_len = (
+                max((len(str(x)) for x in df_show.iloc[:, idx_c].fillna("-")), default=5)
+                if len(df_show) > 0
+                else 5
             )
+            max_len_col = max(len(str(col_name)), max_cell_len)
             pesos_ancho.append(max(min(max_len_col, 24), 7))
         suma_pesos = sum(pesos_ancho)
         anchos = [ancho_total * (p / suma_pesos) for p in pesos_ancho]
@@ -91,14 +129,20 @@ class QuantReportPDF(FPDF):
             self.set_fill_color(30, 65, 105)
             self.set_text_color(255, 255, 255)
             x_ini = 10.0
-            y_ini = self.get_y()
             max_lineas = 1
             textos_limpios = [_limpiar_texto(c) for c in cols]
             for i, txt in enumerate(textos_limpios):
-                lineas = self.multi_cell(anchos[i], line_h, txt, split_only=True)
+                lineas = self._dividir_lineas(anchos[i], line_h, txt)
                 max_lineas = max(max_lineas, len(lineas))
             altura_fila = max_lineas * line_h + 2.0
 
+            if self.get_y() + altura_fila > 272:
+                self.add_page()
+                self.set_font("Helvetica", "B", font_size)
+                self.set_fill_color(30, 65, 105)
+                self.set_text_color(255, 255, 255)
+
+            y_ini = self.get_y()
             x_curr = x_ini
             for i, txt in enumerate(textos_limpios):
                 self.rect(x_curr, y_ini, anchos[i], altura_fila, style="FD")
@@ -115,9 +159,14 @@ class QuantReportPDF(FPDF):
             celdas_txt = []
             max_lineas = 1
             for i, val in enumerate(row):
-                txt = f"{val:.3f}" if isinstance(val, float) else _limpiar_texto(str(val))
+                if pd.isna(val):
+                    txt = "-"
+                elif isinstance(val, (float, np.floating)):
+                    txt = f"{float(val):.3f}"
+                else:
+                    txt = _limpiar_texto(str(val))
                 celdas_txt.append(txt)
-                lineas = self.multi_cell(anchos[i], line_h, txt, split_only=True)
+                lineas = self._dividir_lineas(anchos[i], line_h, txt)
                 max_lineas = max(max_lineas, len(lineas))
             altura_fila = max_lineas * line_h + 1.8
 
@@ -145,12 +194,22 @@ class QuantReportPDF(FPDF):
     def agregar_imagen_bytes(self, img_bytes: bytes, caption: str = "", ancho_mm: float = 185.0):
         if not img_bytes:
             return
-        if self.get_y() > 175:
+        buf_img, (w_px, h_px) = _normalizar_imagen_con_tamano(img_bytes)
+        aspecto = (h_px / w_px) if w_px > 0 else 0.55
+        alto_max_pagina = 235.0
+        ancho_final = ancho_mm
+        alto_mm = ancho_final * aspecto
+        if alto_mm > alto_max_pagina:
+            alto_mm = alto_max_pagina
+            ancho_final = alto_mm / aspecto if aspecto > 0 else ancho_mm
+
+        espacio_caption = 9.0 if caption else 0.0
+        if self.get_y() + espacio_caption + alto_mm > 275.0:
             self.add_page()
         if caption:
             self.subtitulo(caption)
-        buf_img = _normalizar_imagen_rapida(img_bytes)
-        self.image(buf_img, x=12, w=ancho_mm)
+        x_izq = 10.0 + max(0.0, (190.0 - ancho_final) / 2.0)
+        self.image(buf_img, x=x_izq, w=ancho_final)
         self.ln(4)
 
     def agregar_imagen_ruta(self, ruta: str, caption: str = "", ancho_mm: float = 185.0):
@@ -159,32 +218,44 @@ class QuantReportPDF(FPDF):
                 self.agregar_imagen_bytes(f.read(), caption=caption, ancho_mm=ancho_mm)
 
     def agregar_grid_imagenes(self, items: list[tuple[str, bytes]], cols: int = 2):
-        """Renderiza imágenes en cuadrícula de 2 columnas directamente desde memoria."""
+        """Renderiza imágenes en cuadrícula de 2 columnas directamente desde memoria respetando proporciones."""
         if not items:
             return
-        ancho_col = 92.0
+        cols = max(1, int(cols))
         espacio_x = 6.0
-        alto_estimado = 56.0
+        ancho_col = (190.0 - espacio_x * (cols - 1)) / cols
 
         for i in range(0, len(items), cols):
             par = items[i:i + cols]
-            if self.get_y() + alto_estimado + 12 > 272:
+            preparados = []
+            alto_fila = 0.0
+            for titulo, img_bytes in par:
+                if not img_bytes:
+                    preparados.append((titulo, None, 0.0))
+                    continue
+                buf_img, (w_px, h_px) = _normalizar_imagen_con_tamano(img_bytes)
+                alto_img = ancho_col * (h_px / w_px) if w_px > 0 else 56.0
+                alto_fila = max(alto_fila, alto_img)
+                preparados.append((titulo, buf_img, alto_img))
+
+            if alto_fila <= 0:
+                continue
+
+            if self.get_y() + alto_fila + 12.0 > 274.0:
                 self.add_page()
             y_fila = self.get_y()
 
-            for j, (titulo, img_bytes) in enumerate(par):
-                if not img_bytes:
+            for j, (titulo, buf_img, _) in enumerate(preparados):
+                if buf_img is None:
                     continue
                 x_pos = 10.0 + j * (ancho_col + espacio_x)
                 self.set_xy(x_pos, y_fila)
                 self.set_font("Helvetica", "B", 8.5)
                 self.set_text_color(45, 45, 45)
                 self.cell(ancho_col, 5, _limpiar_texto(titulo), align="C")
-
-                buf_img = _normalizar_imagen_rapida(img_bytes)
                 self.image(buf_img, x=x_pos, y=y_fila + 5.5, w=ancho_col)
 
-            self.set_y(y_fila + alto_estimado + 6)
+            self.set_y(y_fila + alto_fila + 10.0)
 
 
 def _exportar_plotly_a_color(fig, width: int = 950, height: int = 450, scale: int = 1) -> bytes:
@@ -235,6 +306,7 @@ def construir_reporte_pdf(
     donas_grid: list[tuple[str, bytes]] = None,
     tableros_tacticos_4: dict = None,
     figuras_bytes: list[tuple[str, bytes]] = None,
+    imagenes_png_bytes: list[tuple[str, bytes]] = None,
 ) -> bytes:
     """Compila el estado actual completo de la UI en un documento PDF en memoria (bytes)."""
     pdf = QuantReportPDF(orientation="P", unit="mm", format="A4")
@@ -292,11 +364,15 @@ def construir_reporte_pdf(
         pdf.agregar_grid_imagenes(distribuciones_grid, cols=2)
 
     # 5. Diagnósticos Estadísticos y Mapas PNG
-    if imagenes_png:
+    if imagenes_png_bytes or imagenes_png:
         pdf.add_page()
         pdf.titulo_seccion("5. Diagnosticos Estadisticos y Matrices Estructurales")
-        for titulo_png, ruta_png in imagenes_png:
-            pdf.agregar_imagen_ruta(ruta_png, caption=titulo_png)
+        if imagenes_png_bytes:
+            for titulo_png, img_bytes in imagenes_png_bytes:
+                pdf.agregar_imagen_bytes(img_bytes, caption=titulo_png)
+        if imagenes_png:
+            for titulo_png, ruta_png in imagenes_png:
+                pdf.agregar_imagen_ruta(ruta_png, caption=titulo_png)
 
     # 6. Mesa Táctica y Tableros de Ejecución por Modelo
     if tableros_tacticos_4:
@@ -306,12 +382,15 @@ def construir_reporte_pdf(
             pdf.subtitulo(f"Modelo Base: {mod_nombre}")
             c_ind = datos_mod.get("cuadro_indicadores")
             c_est = datos_mod.get("cuadro_estrategias")
+            b_tab = datos_mod.get("imagen_bytes")
             r_tab = datos_mod.get("ruta_tablero")
             if c_ind is not None and not c_ind.empty:
                 pdf.agregar_tabla_df(c_ind)
             if c_est is not None and not c_est.empty:
                 pdf.agregar_tabla_df(c_est)
-            if r_tab:
+            if b_tab:
+                pdf.agregar_imagen_bytes(b_tab, caption=f"Tablero de Decision - {mod_nombre}")
+            elif r_tab:
                 pdf.agregar_imagen_ruta(r_tab, caption=f"Tablero de Decision - {mod_nombre}")
 
     salida = pdf.output()

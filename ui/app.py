@@ -54,11 +54,22 @@ class PortfolioApp:
             st.error(f"❌ Error al sincronizar datos para ({tickers_sel}). Detalle: {e}")
             st.stop()
 
-        tickers_validos = [t for t in tickers_sel if t in y_mensual.columns]
+        tickers_validos = [t for t in tickers_sel if t in y_mensual.columns and t in y_diario.columns]
         if len(tickers_validos) < len(tickers_sel):
             faltantes = set(tickers_sel) - set(tickers_validos)
-            st.warning(f"⚠️ Sin datos suficientes para: {', '.join(faltantes)}. Se omitirán.")
+            st.warning(f"⚠️ Sin datos suficientes para: {', '.join(sorted(faltantes))}. Se omitirán.")
             st.session_state.lista_tickers = [t for t in st.session_state.lista_tickers if t not in faltantes]
+
+        if len(tickers_validos) < 3:
+            st.error("❌ Se requieren al menos 3 activos con datos históricos válidos para ejecutar el modelo.")
+            st.stop()
+
+        y_diario = y_diario[tickers_validos]
+        y_mensual = y_mensual[tickers_validos]
+        if len(y_mensual) < 2:
+            st.error("❌ El rango de fechas seleccionado tiene menos de 2 meses completos. Selecciona una fecha anterior.")
+            st.stop()
+
         params["tickers_sel"] = tickers_validos
         t_datos = time.perf_counter()
 
@@ -70,10 +81,14 @@ class PortfolioApp:
 
         opt_key = tuple(sorted(params["opt_independientes"].items()))
 
-        df_pesos, _, _ = UIDataService.ejecutar_todo_en_paralelo(
-            tuple(tickers_validos), str(params["start_date"]), params["costo_bps"], params["freq_reb"],
-            views_key, opt_key, y_diario, y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, P, Q
-        )
+        try:
+            df_pesos, _, _ = UIDataService.ejecutar_todo_en_paralelo(
+                tuple(tickers_validos), str(params["start_date"]), params["costo_bps"], params["freq_reb"],
+                views_key, opt_key, y_diario, y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, P, Q
+            )
+        except Exception as e:
+            st.error(f"❌ Error durante la optimización o el backtesting: {e}")
+            st.stop()
         st.session_state["ultimo_df_pesos_cache"] = (
             (tuple(tickers_validos), str(params["start_date"]), views_key, opt_key),
             df_pesos
@@ -136,7 +151,13 @@ class PortfolioApp:
 
         if vista_activa == secciones[3] or generando_pdf:
             res_t4 = TabTacticoView(
-                tickers_validos, res_t2["df_pesos"], params["capital_total"], params["riesgo_pct"], views_key
+                tickers_sel=tickers_validos,
+                df_pesos=res_t2["df_pesos"],
+                capital_total=params["capital_total"],
+                riesgo_pct=params["riesgo_pct"],
+                views_key=views_key,
+                start_str=str(params["start_date"]),
+                opt_key=opt_key,
             ).render()
 
         t_fin = time.perf_counter()

@@ -1,3 +1,4 @@
+import os
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
@@ -8,6 +9,54 @@ from portfolio_optimizer import PortfolioOptimizer
 from risk_diagnostics import RiskDiagnostics
 
 
+_DEFAULTS_OPT = {
+    "ms_method_cov": "ledoit",
+    "ms_permitir_cortos": False,
+    "ms_ventana_meses": 0,
+    "mr_method_cov": "ledoit",
+    "mr_permitir_cortos": False,
+    "mr_ventana_meses": 0,
+    "rp_method_cov": "ledoit",
+    "rp_ventana_meses": 0,
+    "bl_method_cov": "ledoit",
+    "bl_emrp_pct": 5.5,
+    "bl_ventana_meses": 0,
+}
+
+
+def _leer_bytes_si_existe(ruta: str) -> bytes | None:
+    if ruta and os.path.exists(ruta):
+        with open(ruta, "rb") as f:
+            return f.read()
+    return None
+
+
+def _extraer_precios_cierre(data: pd.DataFrame, tickers_esperados: list[str]) -> pd.DataFrame:
+    """Normaliza la salida de `yf.download` a un DataFrame de precios Close indexado por ticker."""
+    if isinstance(data.columns, pd.MultiIndex):
+        lvl0 = data.columns.get_level_values(0)
+        if "Close" in lvl0:
+            precios = data["Close"]
+        elif "Adj Close" in lvl0:
+            precios = data["Adj Close"]
+        else:
+            lvl1 = data.columns.get_level_values(1)
+            campo = "Close" if "Close" in lvl1 else "Adj Close"
+            precios = data.xs(campo, axis=1, level=1)
+    elif "Close" in data.columns:
+        col_name = tickers_esperados[0] if len(tickers_esperados) == 1 else "Close"
+        precios = data[["Close"]].rename(columns={"Close": col_name})
+    elif "Adj Close" in data.columns:
+        col_name = tickers_esperados[0] if len(tickers_esperados) == 1 else "Adj Close"
+        precios = data[["Adj Close"]].rename(columns={"Adj Close": col_name})
+    else:
+        precios = data
+
+    if isinstance(precios, pd.Series):
+        precios = precios.to_frame(name=tickers_esperados[0])
+    return precios
+
+
 def _normalizar_ventana(val: int) -> int | None:
     return None if not val or int(val) <= 0 else int(val)
 
@@ -15,7 +64,7 @@ def _normalizar_ventana(val: int) -> int | None:
 def _worker_backtest(args):
     """Worker concurrente para cada estrategia de backtesting."""
     (
-        nombre_modelo, y_d, y_m, rf_mensual, output_dir,
+        etiqueta, nombre_modelo, y_d, y_m, rf_mensual, output_dir,
         costo_bps_val, freq_reb_val, p_df, q_df,
         method_cov, permitir_cortos, ventana_meses, emrp_mensual
     ) = args
@@ -35,12 +84,16 @@ def _worker_backtest(args):
             modelo=nombre_modelo, freq_meses=freq_reb_val, ventana_meses=ventana_meses,
             method_cov=method_cov, permitir_cortos=permitir_cortos
         )
-    return serie, bt_proc.resumen_costos
+    resumen = {}
+    if bt_proc.resumen_costos:
+        resumen[etiqueta] = next(iter(bt_proc.resumen_costos.values()))
+    return serie, resumen
 
 
 def _worker_optimizacion(args):
     """Worker concurrente para la optimización estática con parámetros independientes por modelo."""
-    y_m, rf_mensual, output_dir, p_df, q_df, opt_cfg = args
+    y_m, rf_mensual, output_dir, p_df, q_df, opt_cfg_raw = args
+    opt_cfg = {**_DEFAULTS_OPT, **(opt_cfg_raw or {})}
 
     opt_ms = PortfolioOptimizer(
         y_mensual=y_m, rf_mensual=rf_mensual,
@@ -137,49 +190,60 @@ class UIDataService:
             progress=False,
             threads=False
         )
-        if data.empty:
+        if data is None or data.empty:
             raise ValueError("No se recibieron datos históricos desde yfinance.")
 
-        if isinstance(data.columns, pd.MultiIndex):
-            precios = data["Close"] if "Close" in data.columns.get_level_values(0) else data.xs("Close", axis=1, level=0)
-        else:
-            precios = data
-
-        precios = precios.dropna(how="all")
+        precios = _extraer_precios_cierre(data, todos)
+        # Eliminar columnas completamente vacías (tickers inválidos) antes de alinear
+        precios = precios.dropna(axis=1, how="all").dropna(how="all")
         if benchmark_ticker not in precios.columns:
             raise ValueError(f"No se encontraron datos para el benchmark {benchmark_ticker}.")
 
+        # Alinear todos los activos al calendario bursátil real del benchmark (evita distorsión
+        # por fines de semana con cripto como BTC-USD y garantiza filas sin NaN para Ledoit-Wolf)
         spy_precios = precios[benchmark_ticker].dropna()
-        spy_diario = spy_precios.pct_change().dropna()
+        precios_dias_bench = precios.loc[spy_precios.index]
 
-        activos_cols = [t for t in tickers_list if t in precios.columns]
-        precios_activos = precios[activos_cols].ffill().dropna(how="all")
-        y_diario = precios_activos.pct_change().dropna(how="all")
+        activos_cols = list(dict.fromkeys(t for t in tickers_list if t in precios_dias_bench.columns))
+        if not activos_cols:
+            raise ValueError("Ninguno de los tickers seleccionados devolvió datos históricos válidos.")
 
-        precios_mensual = precios_activos.resample("ME").last().dropna(how="all")
-        y_mensual = precios_mensual.pct_change().dropna(how="all")
+        precios_activos = precios_dias_bench[activos_cols].ffill().dropna()
+        if precios_activos.empty:
+            raise ValueError("No existen fechas comunes con precios válidos para los tickers seleccionados.")
+
+        spy_alineado = spy_precios.reindex(precios_activos.index).dropna()
+        idx_comun = precios_activos.index.intersection(spy_alineado.index)
+        precios_activos = precios_activos.loc[idx_comun]
+        spy_alineado = spy_alineado.loc[idx_comun]
+
+        spy_diario = spy_alineado.pct_change().dropna()
+        y_diario = precios_activos.pct_change().dropna()
+
+        precios_mensual = precios_activos.resample("ME").last().dropna()
+        y_mensual = precios_mensual.pct_change().dropna()
 
         return y_diario, spy_diario, y_mensual
 
     @staticmethod
     @st.cache_data(ttl=3600, show_spinner="Sincronizando candidatos externos...")
     def sincronizar_retornos_candidatos(candidatos_list: list[str], start_date):
-        if not candidatos_list:
+        cands = list(dict.fromkeys(candidatos_list))
+        if not cands:
             return pd.DataFrame()
         data = yf.download(
-            list(candidatos_list),
+            cands,
             start=str(start_date),
             auto_adjust=True,
             progress=False,
             threads=False
         )
-        if data.empty:
+        if data is None or data.empty:
             return pd.DataFrame()
 
-        if isinstance(data.columns, pd.MultiIndex):
-            precios = data["Close"] if "Close" in data.columns.get_level_values(0) else data.xs("Close", axis=1, level=0)
-        else:
-            precios = data
+        precios = _extraer_precios_cierre(data, cands).dropna(axis=1, how="all")
+        if precios.empty:
+            return pd.DataFrame()
 
         precios_m = precios.ffill().resample("ME").last().dropna(how="all")
         return precios_m.pct_change().dropna(how="all")
@@ -217,6 +281,13 @@ class UIDataService:
             UIDataService._construir_tabla_diagnostico(_y_m, ventana_meses=ventana_meses),
         )
 
+        png_bytes = {
+            "clusters": _leer_bytes_si_existe(os.path.join(output_dir, "clusters_activos.png")),
+            "beta_r2": _leer_bytes_si_existe(os.path.join(output_dir, "diagnostico_beta_r2.png")),
+            "incertidumbre": _leer_bytes_si_existe(os.path.join(output_dir, "incertidumbre_y_no_normalidad.png")),
+            "altman": _leer_bytes_si_existe(os.path.join(output_dir, "altman_zscore_solvencia.png")),
+        }
+
         return {
             "cov_mensual": cov_m,
             "cov_anual": cov_a,
@@ -231,6 +302,7 @@ class UIDataService:
             "regresion_mercado": res_completos.get("regresion_mercado"),
             "incertidumbre": res_completos.get("incertidumbre"),
             "altman_zscore": res_completos.get("altman_zscore"),
+            "png_bytes": png_bytes,
         }
 
     @staticmethod
@@ -246,14 +318,16 @@ class UIDataService:
             return "Estable"
 
         def _cond_num(sub_df: pd.DataFrame) -> float:
-            if sub_df.empty or n_activos == 0:
-                return 0.0
-            cov_m = sub_df.cov().fillna(0.0).values
-            vals = np.linalg.eigvalsh(cov_m)
-            pos = vals[vals > 1e-12]
-            if len(pos) == 0:
+            if len(sub_df) < 2 or n_activos == 0:
                 return float("inf")
-            return round(float(pos.max() / pos.min()), 2)
+            cov_m = sub_df.cov().values
+            if not np.isfinite(cov_m).all():
+                return float("inf")
+            vals = np.linalg.eigvalsh(cov_m)
+            # Si algún eigenvalor es <= 1e-12, la matriz es singular o casi singular (condición = inf)
+            if len(vals) < n_activos or vals.min() <= 1e-12:
+                return float("inf")
+            return round(float(vals.max() / vals.min()), 2)
 
         ratio_hist = round(t_hist / n_activos, 2) if n_activos > 0 else 0.0
         cond_hist = _cond_num(df_retornos)
@@ -293,7 +367,7 @@ class UIDataService:
             progress=False,
             threads=False
         )
-        if not isinstance(df.columns, pd.MultiIndex):
+        if df is not None and not df.empty and not isinstance(df.columns, pd.MultiIndex) and len(tickers_list) == 1:
             df.columns = pd.MultiIndex.from_product([df.columns, tickers_list])
         return df
 
@@ -344,21 +418,7 @@ class UIDataService:
         _p_df=None,
         _q_df=None,
     ):
-        opt_cfg = dict(opt_key) if opt_key else {}
-        defaults_opt = {
-            "ms_method_cov": "ledoit",
-            "ms_permitir_cortos": False,
-            "ms_ventana_meses": 0,
-            "mr_method_cov": "ledoit",
-            "mr_permitir_cortos": False,
-            "mr_ventana_meses": 0,
-            "rp_method_cov": "ledoit",
-            "rp_ventana_meses": 0,
-            "bl_method_cov": "ledoit",
-            "bl_emrp_pct": 5.5,
-            "bl_ventana_meses": 0,
-        }
-        opt_cfg = {**defaults_opt, **opt_cfg}
+        opt_cfg = {**_DEFAULTS_OPT, **(dict(opt_key) if opt_key else {})}
 
         emrp_bl_mensual = (float(opt_cfg["bl_emrp_pct"]) / 100.0) / 12.0
         ventanas_auto = [
@@ -372,6 +432,7 @@ class UIDataService:
         ventana_ew = min(ventanas_auto) if ventanas_auto else None
 
         config_bt = {
+            "Max Sharpe": ("Sharpe", opt_cfg["ms_method_cov"], opt_cfg["ms_permitir_cortos"], _normalizar_ventana(opt_cfg["ms_ventana_meses"]), None),
             "Risk Parity": ("RP", opt_cfg["rp_method_cov"], False, _normalizar_ventana(opt_cfg["rp_ventana_meses"]), None),
             "Min Risk": ("MinRisk", opt_cfg["mr_method_cov"], opt_cfg["mr_permitir_cortos"], _normalizar_ventana(opt_cfg["mr_ventana_meses"]), None),
             "Equal Weight": ("Equal Weight", "ledoit", False, ventana_ew, None),
@@ -380,7 +441,7 @@ class UIDataService:
 
         paquetes_bt = {
             etiqueta: (
-                cod, _y_d, _y_m, rf_mensual, output_dir, costo_bps_val, freq_reb_val, _p_df, _q_df,
+                etiqueta, cod, _y_d, _y_m, rf_mensual, output_dir, costo_bps_val, freq_reb_val, _p_df, _q_df,
                 m_cov, p_cortos, v_meses, emrp_m
             )
             for etiqueta, (cod, m_cov, p_cortos, v_meses, emrp_m) in config_bt.items()
@@ -389,7 +450,7 @@ class UIDataService:
 
         estrategias_res, costos_res = {}, {}
 
-        with ThreadPoolExecutor(max_workers=5) as exec_pool:
+        with ThreadPoolExecutor(max_workers=6) as exec_pool:
             futuro_opt = exec_pool.submit(_worker_optimizacion, (_y_m, rf_mensual, output_dir, _p_df, _q_df, opt_cfg))
             futuros_bt = {etq: exec_pool.submit(_worker_backtest, pkg) for etq, pkg in paquetes_bt.items()}
 
@@ -401,6 +462,51 @@ class UIDataService:
                     costos_res.update(resumen_hilo)
 
         return df_pesos, estrategias_res, costos_res
+
+    @staticmethod
+    @st.cache_data(ttl=3600, show_spinner="Generando frontera eficiente y análisis de Benninga...")
+    def generar_artefactos_optimizacion_cacheados(
+        tickers_tuple: tuple,
+        start_str: str,
+        views_key: tuple,
+        opt_key: tuple,
+        _y_m: pd.DataFrame,
+        _df_pesos: pd.DataFrame,
+        rf_mensual: float,
+        output_dir: str,
+    ) -> dict:
+        """Genera y cachea la Frontera de Black y los gráficos de frontera eficientes actualizados."""
+        opt_cfg = {**_DEFAULTS_OPT, **(dict(opt_key) if opt_key else {})}
+        opt = PortfolioOptimizer(
+            y_mensual=_y_m,
+            rf_mensual=rf_mensual,
+            method_cov=opt_cfg["ms_method_cov"],
+            output_dir=output_dir,
+        )
+
+        df_black = opt.reconstruir_frontera_black(
+            w_x=_df_pesos["Max_Sharpe"],
+            w_y=_df_pesos["Min_Risk"],
+            n_puntos=25,
+        )
+        try:
+            opt.graficar_frontera_modelos(_df_pesos)
+        except Exception:
+            pass
+        try:
+            opt.comparar_fronteras_restriccion(n_puntos=35)
+        except Exception:
+            pass
+        try:
+            opt.auditar_eficiencia_mv(_df_pesos)
+        except Exception:
+            pass
+
+        return {
+            "df_black": df_black,
+            "frontera_eficiente_bytes": _leer_bytes_si_existe(os.path.join(output_dir, "frontera_eficiente.png")),
+            "frontera_short_bytes": _leer_bytes_si_existe(os.path.join(output_dir, "comparacion_fronteras_short_sales.png")),
+        }
 
     @staticmethod
     def optimizar_modelos_cacheados(

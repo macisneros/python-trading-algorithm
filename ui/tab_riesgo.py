@@ -102,8 +102,13 @@ class TabRiesgoView:
             nbins: int = 20,
             recortar_outliers_eje: bool = False,
     ) -> go.Figure:
+        if serie is None or serie.empty:
+            fig = go.Figure()
+            fig.update_layout(title=titulo, template="plotly_white", height=430)
+            return fig
+
         media = float(serie.mean())
-        std = float(serie.std())
+        std = float(serie.std()) if len(serie) > 1 else 0.0
         mediana = float(serie.median())
         var_95 = float(np.percentile(serie, 5))
 
@@ -198,11 +203,29 @@ class TabRiesgoView:
             recortar_outliers_eje=True,
         )
 
-        media_m, std_m = float(serie_m.mean()), float(serie_m.std())
-        mediana_m, var_95_m = float(serie_m.median()), float(np.percentile(serie_m, 5))
-        p95_m = float(np.percentile(serie_m, 95))
-        q1_m = float(np.percentile(serie_m, 25))
-        q3_m = float(np.percentile(serie_m, 75))
+        def _stats_col(s: pd.Series, factor_anual: float, dec_media: int) -> list[str]:
+            if s is None or s.empty:
+                return ["0"] + ["N/A"] * 13
+            m = float(s.mean())
+            sd = float(s.std()) if len(s) > 1 else 0.0
+            sk = float(s.skew()) if len(s) > 2 else np.nan
+            kt = float(s.kurt()) if len(s) > 3 else np.nan
+            return [
+                f"{len(s)}",
+                f"{m:.{dec_media}f}%",
+                f"{sd:.{dec_media}f}%",
+                f"{m * factor_anual:.2f}%",
+                f"{sd * np.sqrt(factor_anual):.2f}%",
+                f"{float(s.min()):.2f}%",
+                f"{float(np.percentile(s, 5)):.2f}%",
+                f"{float(np.percentile(s, 25)):.2f}%",
+                f"{float(s.median()):.2f}%",
+                f"{float(np.percentile(s, 75)):.2f}%",
+                f"{float(np.percentile(s, 95)):.2f}%",
+                f"{float(s.max()):.2f}%",
+                f"{sk:.3f}" if pd.notna(sk) else "N/A",
+                f"{kt:.3f}" if pd.notna(kt) else "N/A",
+            ]
 
         tabla_detalle = pd.DataFrame({
             "Métrica Estadística": [
@@ -221,38 +244,8 @@ class TabRiesgoView:
                 "Asimetría (Skewness)",
                 "Curtosis en Exceso",
             ],
-            "Retornos Mensuales": [
-                f"{len(serie_m)}",
-                f"{media_m:.2f}%",
-                f"{std_m:.2f}%",
-                f"{media_m * 12:.2f}%",
-                f"{std_m * np.sqrt(12):.2f}%",
-                f"{serie_m.min():.2f}%",
-                f"{var_95_m:.2f}%",
-                f"{q1_m:.2f}%",
-                f"{mediana_m:.2f}%",
-                f"{q3_m:.2f}%",
-                f"{p95_m:.2f}%",
-                f"{serie_m.max():.2f}%",
-                f"{serie_m.skew():.3f}",
-                f"{serie_m.kurt():.3f}",
-            ],
-            "Retornos Diarios": [
-                f"{len(serie_d)}",
-                f"{serie_d.mean():.3f}%",
-                f"{serie_d.std():.3f}%",
-                f"{serie_d.mean() * 252:.2f}%",
-                f"{serie_d.std() * np.sqrt(252):.2f}%",
-                f"{serie_d.min():.2f}%",
-                f"{np.percentile(serie_d, 5):.2f}%",
-                f"{np.percentile(serie_d, 25):.2f}%",
-                f"{serie_d.median():.2f}%",
-                f"{np.percentile(serie_d, 75):.2f}%",
-                f"{np.percentile(serie_d, 95):.2f}%",
-                f"{serie_d.max():.2f}%",
-                f"{serie_d.skew():.3f}",
-                f"{serie_d.kurt():.3f}",
-            ],
+            "Retornos Mensuales": _stats_col(serie_m, 12.0, 2),
+            "Retornos Diarios": _stats_col(serie_d, 252.0, 3),
         })
 
         return fig_mensual, fig_diaria, tabla_detalle
@@ -275,6 +268,8 @@ class TabRiesgoView:
         with st.expander("📍 Mapa de Rentabilidad vs. Riesgo Anualizado", expanded=True):
             st.plotly_chart(fig_rr, width="stretch", key=f"rr_{firma_img}")
 
+        png_bytes_riesgo = res_diag.get("png_bytes", {}) if isinstance(res_diag, dict) else {}
+
         # 2. Matriz de Covarianza y Estabilidad Numérica (Benninga)
         st.subheader("Matriz de Covarianza y Estabilidad Numérica (Benninga)")
         df_benninga = res_diag.get("diagnostico_benninga")
@@ -286,7 +281,8 @@ class TabRiesgoView:
 
         if df_cov is not None and not df_cov.empty:
             st.markdown("**Diagnóstico de Covarianza y Estabilidad**")
-            st.dataframe(df_cov, width='stretch', hide_index=True)
+            df_cov_show = df_cov.reset_index() if df_cov.index.name else df_cov
+            st.dataframe(df_cov_show, width='stretch', hide_index=True)
 
         # 3. Evolución Comparativa de Volatilidad Móvil Anualizada
         fig_vol_global = self._construir_figura_volatilidades(ventana=22)
@@ -295,11 +291,14 @@ class TabRiesgoView:
 
         # 4. Clustermap Jerárquico (Ward) y Matriz de Correlación
         ruta_cluster = os.path.join(config.OUTPUT_DIR, "clusters_activos.png")
+        bytes_cluster = png_bytes_riesgo.get("clusters")
         fig_corr = self._construir_figura_correlacion()
         with st.expander("🖼️ Clustermap Jerárquico (Ward) y Matriz de Correlación", expanded=True):
             col_clust, col_corr = st.columns(2)
             with col_clust:
-                if os.path.exists(ruta_cluster):
+                if bytes_cluster:
+                    st.image(bytes_cluster, width="stretch")
+                elif os.path.exists(ruta_cluster):
                     st.image(ruta_cluster, width="stretch")
                 else:
                     st.info("No se encontró `clusters_activos.png` en la carpeta de salida.")
@@ -337,11 +336,14 @@ class TabRiesgoView:
 
         # 6. Diagnóstico de Riesgo Sistemático (Beta vs. R²)
         ruta_betas = os.path.join(config.OUTPUT_DIR, "diagnostico_beta_r2.png")
+        bytes_betas = png_bytes_riesgo.get("beta_r2")
         archivos_betas = [ruta_betas] if os.path.exists(ruta_betas) else sorted([
             f for f in glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*beta*.png"), recursive=True)
         ])
         with st.expander(f"📐 Diagnóstico de Riesgo Sistemático (Beta vs. R² contra {config.BENCHMARK})", expanded=True):
-            if archivos_betas:
+            if bytes_betas:
+                st.image(bytes_betas, width="stretch")
+            elif archivos_betas:
                 for ruta_b in archivos_betas:
                     st.image(ruta_b, width="stretch")
             else:
@@ -349,24 +351,27 @@ class TabRiesgoView:
 
         # 7. Incertidumbre de Estimación y No-Normalidad
         ruta_inc = os.path.join(config.OUTPUT_DIR, "incertidumbre_y_no_normalidad.png")
+        bytes_inc = png_bytes_riesgo.get("incertidumbre")
         archivos_inc = [ruta_inc] if os.path.exists(ruta_inc) else sorted([
             f for f in glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*incertidumbre*.png"), recursive=True)
         ])
         with st.expander("🎯 Incertidumbre de Estimación (Error Estándar) y No-Normalidad", expanded=True):
-            if archivos_inc:
-                for ruta_inc in archivos_inc:
-                    st.image(ruta_inc, width="stretch")
+            if bytes_inc:
+                st.image(bytes_inc, width="stretch")
+            elif archivos_inc:
+                for ruta_i in archivos_inc:
+                    st.image(ruta_i, width="stretch")
             else:
                 st.info("No se encontró el gráfico de incertidumbre de estimación en la carpeta de salida.")
 
         # 8. Diagnóstico Fundamental de Solvencia (Altman Z-Score)
         ruta_zscore = os.path.join(config.OUTPUT_DIR, "altman_zscore_solvencia.png")
-        archivos_zscore = [ruta_zscore] if os.path.exists(ruta_zscore) else sorted([
-            f for f in glob.glob(os.path.join(config.OUTPUT_DIR, "**", "*.png"), recursive=True)
-            if any(k in os.path.basename(f).lower() for k in ["altman", "z_score", "zscore", "solvencia"])
-        ])
+        bytes_altman = png_bytes_riesgo.get("altman")
+        archivos_zscore = [ruta_zscore] if os.path.exists(ruta_zscore) else []
         with st.expander("🏦 Diagnóstico Fundamental de Solvencia (Altman Z-Score)", expanded=True):
-            if archivos_zscore:
+            if bytes_altman:
+                st.image(bytes_altman, width="stretch")
+            elif archivos_zscore:
                 for ruta_z in archivos_zscore:
                     st.image(ruta_z, width="stretch")
             else:
@@ -386,6 +391,7 @@ class TabRiesgoView:
             "fig_riesgo_retorno": fig_rr,
             "fig_volatilidades": fig_vol_global,
             "fig_correlacion": fig_corr,
+            "png_bytes_riesgo": png_bytes_riesgo,
             "archivos_cluster": archivos_cluster,
             "archivos_betas": archivos_betas,
             "archivos_zscore": archivos_zscore,

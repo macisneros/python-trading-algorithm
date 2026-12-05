@@ -1,9 +1,16 @@
 import os
 import sys
-import time
-import inspect
-import warnings
 import subprocess
+
+# Atajo rápido para la UI: evita importar pandas/matplotlib/riskfolio/sklearn antes de lanzar Streamlit
+if __name__ == "__main__" and ("--ui" in sys.argv or "-ui" in sys.argv):
+    ruta_app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "app.py")
+    print("\n🚀 Abriendo interfaz web interactiva en el navegador...")
+    subprocess.run([sys.executable, "-m", "streamlit", "run", ruta_app])
+    sys.exit(0)
+
+import time
+import warnings
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 # Backend no-interactivo obligatorio antes de importar matplotlib/seaborn en procesos paralelos
@@ -28,100 +35,62 @@ def _worker_opt_consola(args):
     """Ejecuta la optimización estática y exporta sus gráficos/Excel en un núcleo independiente."""
     import matplotlib
     matplotlib.use("Agg")
-    y_m, rf_mensual, output_dir, p_df, q_df = args
-    opt = PortfolioOptimizer(y_mensual=y_m, rf_mensual=rf_mensual, output_dir=output_dir)
+    y_m, rf_mensual, emrp_mensual, output_dir, p_df, q_df = args
+    opt = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual, emrp_mensual=emrp_mensual, output_dir=output_dir
+    )
     return opt.comparar_y_exportar_modelos(P=p_df, Q=q_df)
 
 
 def _worker_bt_consola(args):
     """Ejecuta un backtest rolling-window en un núcleo independiente."""
-    modelo, y_d, y_m, rf_mensual, output_dir, costo_bps, freq_meses, p_df, q_df = args
-    opt = PortfolioOptimizer(y_mensual=y_m, rf_mensual=rf_mensual, output_dir=output_dir)
+    modelo, y_d, y_m, rf_mensual, emrp_mensual, output_dir, costo_bps, freq_meses, ventana_meses, p_df, q_df = args
+    opt = PortfolioOptimizer(
+        y_mensual=y_m, rf_mensual=rf_mensual, emrp_mensual=emrp_mensual, output_dir=output_dir
+    )
     bt = BacktestEngine(y_diario=y_d, y_mensual=y_m, optimizer=opt, costo_bps=costo_bps)
     if modelo == "Equal Weight":
-        serie = bt.calcular_equal_weight(freq_meses=freq_meses)
+        serie = bt.calcular_equal_weight(freq_meses=freq_meses, ventana_meses=ventana_meses)
     elif modelo == "BL":
-        serie = bt.ejecutar_backtest(modelo="BL", freq_meses=freq_meses, P=p_df, Q=q_df)
+        serie = bt.ejecutar_backtest(
+            modelo="BL", freq_meses=freq_meses, ventana_meses=ventana_meses, P=p_df, Q=q_df
+        )
     else:
-        serie = bt.ejecutar_backtest(modelo=modelo, freq_meses=freq_meses)
+        serie = bt.ejecutar_backtest(
+            modelo=modelo, freq_meses=freq_meses, ventana_meses=ventana_meses
+        )
     return serie, bt.resumen_costos
 
 
 def _construir_views_default(tickers: list[str]):
-    """Construye matrices P y Q para Black-Litterman según los tickers activos."""
-    views_base = [
-        {"tipo": "Absoluto", "activo_1": "NVDA", "activo_2": "-", "retorno": 18.0},
-        {"tipo": "Absoluto", "activo_1": "MSFT", "activo_2": "-", "retorno": 14.0},
-        {"tipo": "Relativo", "activo_1": "AMD", "activo_2": "QCOM", "retorno": 5.0},
-    ]
-    views_validas = [
-        v for v in views_base
-        if v["activo_1"] in tickers and (v["tipo"] == "Absoluto" or v["activo_2"] in tickers)
-    ]
-    if not views_validas:
+    """Construye matrices P y Q para Black-Litterman a partir de `config.BL_VIEWS`."""
+    filas_p, valores_q = [], []
+    for v in config.BL_VIEWS:
+        activos = v.get("activos", {})
+        if not activos or not all(t in tickers for t in activos):
+            continue
+        fila = [float(activos.get(t, 0.0)) for t in tickers]
+        if not any(val != 0.0 for val in fila):
+            continue
+        filas_p.append(fila)
+        valores_q.append(float(v.get("retorno_anual", 0.0)) / 12.0)
+
+    if not filas_p:
         return None, None
 
-    filas_p, valores_q = [], []
-    for v in views_validas:
-        fila = {t: 0.0 for t in tickers}
-        fila[v["activo_1"]] = 1.0
-        if v["tipo"] == "Relativo":
-            fila[v["activo_2"]] = -1.0
-        filas_p.append([fila[t] for t in tickers])
-        valores_q.append((v["retorno"] / 100.0) / 12.0)
-
     P = pd.DataFrame(filas_p, columns=tickers)
-    Q = pd.DataFrame(valores_q)
+    Q = pd.DataFrame(valores_q, columns=["Retorno_Esperado"])
     return P, Q
 
 
 def _ejecutar_todos_metodos_diagnostico(diag: RiskDiagnostics, spy_diario: pd.Series):
-    """Ejecuta todos los métodos de generación de gráficos y tablas de RiskDiagnostics."""
-    metodos_ya_llamados = set()
-
-    # 1. Priorizar métodos orquestadores si existen
-    for nombre_orq in ["generar_todos_graficos", "ejecutar_diagnostico_completo", "generar_reporte"]:
-        if hasattr(diag, nombre_orq):
-            fn = getattr(diag, nombre_orq)
-            sig = inspect.signature(fn).parameters
-            kwargs = {}
-            if "abrir_navegador" in sig:
-                kwargs["abrir_navegador"] = False
-            if "benchmark" in sig:
-                kwargs["benchmark"] = spy_diario
-            if "spy_diario" in sig:
-                kwargs["spy_diario"] = spy_diario
-            fn(**kwargs)
-            metodos_ya_llamados.add(nombre_orq)
-
-    # 2. Ejecutar cualquier otro método público de gráficos/diagnóstico/exportación que no haya corrido
-    for nombre_metodo, fn in inspect.getmembers(diag, predicate=inspect.ismethod):
-        if nombre_metodo.startswith("_") or nombre_metodo in metodos_ya_llamados:
-            continue
-        if any(pref in nombre_metodo for pref in ["graficar_", "diagnosticar_", "exportar_", "analizar_", "calcular_"]):
-            try:
-                sig = inspect.signature(fn).parameters
-                kwargs = {}
-                if "abrir_navegador" in sig:
-                    kwargs["abrir_navegador"] = False
-                if "ventana_meses" in sig:
-                    kwargs["ventana_meses"] = None
-                if "benchmark" in sig:
-                    kwargs["benchmark"] = spy_diario
-                if "spy_diario" in sig:
-                    kwargs["spy_diario"] = spy_diario
-                # Solo llamar si no tiene parámetros obligatorios sin valor por defecto
-                obligatorios = [
-                    p for p in sig.values()
-                    if p.default is inspect.Parameter.empty and p.name not in kwargs
-                ]
-                if not obligatorios:
-                    res = fn(**kwargs)
-                    # Si devuelve DataFrame de covarianza, exportarlo también a Excel/CSV si no existe
-                    if nombre_metodo == "diagnosticar_matriz_covarianza" and isinstance(res, pd.DataFrame):
-                        res.to_excel(os.path.join(config.OUTPUT_DIR, "diagnostico_covarianza.xlsx"))
-            except Exception as e:
-                print(f"      ⚠️ Aviso en RiskDiagnostics.{nombre_metodo}: {e}")
+    """Ejecuta el pipeline completo de diagnósticos de RiskDiagnostics sin duplicar llamadas."""
+    return diag.ejecutar_diagnostico_completo(
+        benchmark_diario=spy_diario,
+        ventana_vol=config.VENTANA_VOL_DIAS,
+        ventana_cov_meses=config.VENTANA_EST_MESES,
+        modo_rapido_ui=False,
+    )
 
 
 def main():
@@ -143,30 +112,35 @@ def main():
     # 2. Cómputo pesado en PARALELO (Optimización + Backtests + Descarga OHLCV Táctica)
     print("\n[2/4] Ejecutando optimización y backtesting en paralelo multi-núcleo...")
     P, Q = _construir_views_default(tickers_validos)
-    freq_reb_meses = 3
+    freq_reb_meses = config.FREQ_REBALANCEO
 
     tareas_bt = {"Risk Parity": "RP", "Min Risk": "MinRisk", "Equal Weight": "Equal Weight"}
     if P is not None and Q is not None:
         tareas_bt["Black-Litterman"] = "BL"
 
     paquetes_bt = {
-        etiqueta: (cod, y_diario, y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, config.COSTO_BPS, freq_reb_meses, P, Q)
+        etiqueta: (
+            cod, y_diario, y_mensual, config.RF_MENSUAL, config.EMRP_MENSUAL,
+            config.OUTPUT_DIR, config.COSTO_BPS, freq_reb_meses, config.VENTANA_EST_MESES, P, Q
+        )
         for etiqueta, cod in tareas_bt.items()
     }
 
     estrategias = {}
     resumen_costos = {}
+    tickers_ohlc = list(dict.fromkeys(tickers_validos + [config.BENCHMARK]))
 
     with ThreadPoolExecutor(max_workers=2) as io_exec:
         futuro_ohlc = io_exec.submit(
-            yf.download, tickers_validos + [config.BENCHMARK],
+            yf.download, tickers_ohlc,
             period="14mo", auto_adjust=True, progress=False, threads=False
         )
 
         try:
             with ProcessPoolExecutor(max_workers=5) as cpu_exec:
                 futuro_opt = cpu_exec.submit(
-                    _worker_opt_consola, (y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, P, Q)
+                    _worker_opt_consola,
+                    (y_mensual, config.RF_MENSUAL, config.EMRP_MENSUAL, config.OUTPUT_DIR, P, Q)
                 )
                 futuros_bt = {etq: cpu_exec.submit(_worker_bt_consola, pkg) for etq, pkg in paquetes_bt.items()}
 
@@ -180,7 +154,8 @@ def main():
             print(f"      ⚠️ Fallback a hilos ({e})...")
             with ThreadPoolExecutor(max_workers=5) as fallback_exec:
                 futuro_opt = fallback_exec.submit(
-                    _worker_opt_consola, (y_mensual, config.RF_MENSUAL, config.OUTPUT_DIR, P, Q)
+                    _worker_opt_consola,
+                    (y_mensual, config.RF_MENSUAL, config.EMRP_MENSUAL, config.OUTPUT_DIR, P, Q)
                 )
                 futuros_bt = {etq: fallback_exec.submit(_worker_bt_consola, pkg) for etq, pkg in paquetes_bt.items()}
 
@@ -203,11 +178,23 @@ def main():
     diag = RiskDiagnostics(y_diario=y_diario, y_mensual=y_mensual, output_dir=config.OUTPUT_DIR)
     _ejecutar_todos_metodos_diagnostico(diag, spy_diario)
 
+    if config.CANDIDATOS_EXTERNOS and "Risk_Parity" in df_pesos.columns:
+        try:
+            df_pir = diag.evaluar_mejora_portafolio(
+                pesos_base=df_pesos["Risk_Parity"],
+                tickers_candidatos=config.CANDIDATOS_EXTERNOS,
+                start_date=config.START_DATE,
+                rf_anual=config.RF_ANUAL,
+            )
+            diag.graficar_mejora_portafolio(df_pir)
+        except Exception as e:
+            print(f"      ⚠️ Aviso en Portfolio Improvement Rule: {e}")
+
     rep = PerformanceReporter(
         estrategias=estrategias, benchmark=spy_diario,
         rf_anual=config.RF_ANUAL, output_dir=config.OUTPUT_DIR
     )
-    rep.generar_reporte_completo()
+    rep.generar_reporte_completo(y_diario=y_diario, pesos_modelos=df_pesos)
 
     if resumen_costos:
         pd.DataFrame(resumen_costos).T.to_excel(
@@ -221,23 +208,28 @@ def main():
     print("\n[4/4] Generando tableros tácticos para todos los modelos...")
     advisor = TacticalTradeAdvisor(capital_total=100000, riesgo_por_trade=0.01)
 
-    for modelo_nombre in df_pesos.columns:
-        cuadro_ind, cuadro_est = advisor.generar_cuadros_decision(
-            precios_close=ohlc["Close"][tickers_validos],
-            precios_high=ohlc["High"][tickers_validos],
-            precios_low=ohlc["Low"][tickers_validos],
-            precios_volume=ohlc["Volume"][tickers_validos],
-            spy_close=ohlc["Close"][config.BENCHMARK],
-            pesos_framework=df_pesos[modelo_nombre]
-        )
-        advisor.graficar_tablero_decision(
-            cuadro_indicadores=cuadro_ind,
-            cuadro_estrategias=cuadro_est,
-            pesos_modelo=df_pesos[modelo_nombre],
-            nombre_modelo=modelo_nombre,
-            output_dir=config.OUTPUT_DIR
-        )
-        print(f"      ✔ Tablero táctico generado: {modelo_nombre}")
+    if ohlc is not None and not ohlc.empty and "Close" in ohlc.columns.get_level_values(0):
+        tickers_ohlc_ok = [t for t in tickers_validos if t in ohlc["Close"].columns]
+        vol_df = ohlc["Volume"][tickers_ohlc_ok] if "Volume" in ohlc.columns.get_level_values(0) else None
+        for modelo_nombre in df_pesos.columns:
+            cuadro_ind, cuadro_est = advisor.generar_cuadros_decision(
+                precios_close=ohlc["Close"][tickers_ohlc_ok],
+                precios_high=ohlc["High"][tickers_ohlc_ok],
+                precios_low=ohlc["Low"][tickers_ohlc_ok],
+                precios_volume=vol_df,
+                spy_close=ohlc["Close"][config.BENCHMARK],
+                pesos_framework=df_pesos[modelo_nombre].reindex(tickers_ohlc_ok).fillna(0.0)
+            )
+            advisor.graficar_tablero_decision(
+                cuadro_indicadores=cuadro_ind,
+                cuadro_estrategias=cuadro_est,
+                pesos_modelo=df_pesos[modelo_nombre],
+                nombre_modelo=modelo_nombre,
+                output_dir=config.OUTPUT_DIR
+            )
+            print(f"      ✔ Tablero táctico generado: {modelo_nombre}")
+    else:
+        print("      ⚠️ No se pudieron descargar datos OHLCV válidos para los tableros tácticos.")
 
     t_fin = time.perf_counter()
     print("\n" + "=" * 65)
@@ -247,9 +239,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--ui" in sys.argv:
-        ruta_app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui", "app.py")
-        print("\n🚀 Abriendo interfaz web interactiva en el navegador...")
-        subprocess.run([sys.executable, "-m", "streamlit", "run", ruta_app])
-    else:
-        main()
+    main()

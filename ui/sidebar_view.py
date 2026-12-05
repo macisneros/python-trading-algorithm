@@ -37,18 +37,24 @@ class SidebarView:
         raw = st.session_state.nuevo_ticker_input
         if raw:
             nuevos = [t.strip().upper() for t in raw.replace(";", ",").split(",") if t.strip()]
-            actuales = list(st.session_state.get("pills_tickers", st.session_state.lista_tickers))
+            actuales = list(st.session_state.get("pills_tickers") or st.session_state.lista_tickers)
             for t in nuevos:
                 if t not in st.session_state.lista_tickers:
                     st.session_state.lista_tickers.append(t)
                 if t not in actuales:
                     actuales.append(t)
+                if t in st.session_state.lista_candidatos:
+                    st.session_state.lista_candidatos = [c for c in st.session_state.lista_candidatos if c != t]
+            if "pills_candidatos" in st.session_state and st.session_state.pills_candidatos is not None:
+                st.session_state.pills_candidatos = [
+                    c for c in st.session_state.pills_candidatos if c not in nuevos
+                ]
             st.session_state.pills_tickers = actuales
             st.session_state.nuevo_ticker_input = ""
 
     @staticmethod
     def _sincronizar_tickers():
-        seleccionados = st.session_state.pills_tickers
+        seleccionados = st.session_state.get("pills_tickers") or []
         st.session_state.lista_tickers = [t for t in st.session_state.lista_tickers if t in seleccionados]
 
     @staticmethod
@@ -56,7 +62,7 @@ class SidebarView:
         raw = st.session_state.nuevo_candidato_input
         if raw:
             nuevos = [t.strip().upper() for t in raw.replace(";", ",").split(",") if t.strip()]
-            actuales = list(st.session_state.get("pills_candidatos", st.session_state.lista_candidatos))
+            actuales = list(st.session_state.get("pills_candidatos") or st.session_state.lista_candidatos)
             for t in nuevos:
                 if t not in st.session_state.lista_candidatos and t not in st.session_state.lista_tickers:
                     st.session_state.lista_candidatos.append(t)
@@ -67,7 +73,7 @@ class SidebarView:
 
     @staticmethod
     def _sincronizar_candidatos():
-        seleccionados = st.session_state.pills_candidatos
+        seleccionados = st.session_state.get("pills_candidatos") or []
         st.session_state.lista_candidatos = [t for t in st.session_state.lista_candidatos if t in seleccionados]
 
     def render_controles_principales(self) -> dict:
@@ -86,6 +92,11 @@ class SidebarView:
         )
         if "pills_tickers" not in st.session_state:
             st.session_state["pills_tickers"] = list(st.session_state.lista_tickers)
+        else:
+            st.session_state["pills_tickers"] = [
+                t for t in (st.session_state["pills_tickers"] or [])
+                if t in st.session_state.lista_tickers
+            ]
 
         tickers_sel = list(st.sidebar.pills(
             "Activos activos:",
@@ -95,7 +106,7 @@ class SidebarView:
             on_change=self._sincronizar_tickers,
             label_visibility="collapsed",
             help="Activa o desactiva tickers del portafolio principal (mínimo 3 activos)."
-        ))
+        ) or [])
 
         st.sidebar.markdown("**Candidatos externos**")
         st.sidebar.text_input(
@@ -109,6 +120,11 @@ class SidebarView:
         candidatos_disp = [t for t in st.session_state.lista_candidatos if t not in tickers_sel]
         if "pills_candidatos" not in st.session_state:
             st.session_state["pills_candidatos"] = list(candidatos_disp)
+        else:
+            st.session_state["pills_candidatos"] = [
+                t for t in (st.session_state["pills_candidatos"] or [])
+                if t in candidatos_disp
+            ]
 
         candidatos_sel = list(st.sidebar.pills(
             "Candidatos activos:",
@@ -118,7 +134,7 @@ class SidebarView:
             on_change=self._sincronizar_candidatos,
             label_visibility="collapsed",
             help="Selecciona los candidatos externos que se evaluarán en la sección PIR."
-        ))
+        ) or [])
 
         opciones_freq = [1, 3, 6, 12]
         idx_freq = opciones_freq.index(st.session_state.freq_reb_val) if st.session_state.freq_reb_val in opciones_freq else 1

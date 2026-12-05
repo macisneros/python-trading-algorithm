@@ -80,7 +80,8 @@ class RiskDiagnostics:
 
             barras = ax2.barh(vol_anual_s.index, vol_anual_s.values, color='#1f77b4', edgecolor='black', alpha=0.82)
             ax2.bar_label(barras, fmt='%.1f%%', padding=4, fontsize=9, fontweight='bold')
-            ax2.set_xlim(0, max(vol_anual_s.values) * 1.18)
+            max_vol = float(np.nanmax(vol_anual_s.values)) if len(vol_anual_s) > 0 else 0.0
+            ax2.set_xlim(0, max(max_vol * 1.18, 1.0))
             ax2.set_title('Volatilidad Anualizada Incondicional')
             ax2.set_xlabel('Volatilidad Anual (%)')
             ax2.grid(axis='x', alpha=0.3)
@@ -101,37 +102,51 @@ class RiskDiagnostics:
             fig.savefig(os.path.join(self.output_dir, 'correlaciones.png'), dpi=150, bbox_inches='tight')
             plt.close(fig)
 
-        ax = rp.plot_clusters(returns=self.y_mensual, codependence='pearson', linkage='ward')
-        fig_cluster = ax.figure if hasattr(ax, 'figure') else plt.gcf()
-        fig_cluster.savefig(os.path.join(self.output_dir, 'clusters_activos.png'), dpi=150, bbox_inches='tight')
-        plt.close('all')
+        if self.y_mensual.shape[1] >= 2:
+            ax = rp.plot_clusters(returns=self.y_mensual, codependence='pearson', linkage='ward')
+            fig_cluster = ax.figure if hasattr(ax, 'figure') else plt.gcf()
+            fig_cluster.savefig(os.path.join(self.output_dir, 'clusters_activos.png'), dpi=150, bbox_inches='tight')
+            plt.close(fig_cluster)
 
     def diagnosticar_matriz_covarianza(self, ventana_meses: int | None = None) -> pd.DataFrame:
         T_total, N = self.y_mensual.shape
 
         if ventana_meses is None:
             ventana_auto = max(12, N * 2)
-            max_permitido = max(12, T_total - 6)
+            max_permitido = max(1, T_total - 6) if T_total > 6 else max(1, T_total)
             ventana_meses = min(ventana_auto, max_permitido)
+        else:
+            ventana_meses = max(1, min(int(ventana_meses), T_total))
 
-        cov_completa = self.y_mensual.cov(ddof=1) * 12
-        cov_ventana = self.y_mensual.tail(ventana_meses).cov(ddof=1) * 12
+        sub_ventana = self.y_mensual.tail(ventana_meses)
+        t_ventana = len(sub_ventana)
 
-        cond_completa = float(np.linalg.cond(cov_completa.values))
-        cond_ventana = float(np.linalg.cond(cov_ventana.values))
+        def _cond_seguro(df_sub: pd.DataFrame) -> float:
+            if len(df_sub) < 2 or df_sub.shape[1] == 0:
+                return float('inf')
+            cov_mat = (df_sub.cov(ddof=1) * 12).values
+            if not np.isfinite(cov_mat).all():
+                return float('inf')
+            try:
+                return float(np.linalg.cond(cov_mat))
+            except np.linalg.LinAlgError:
+                return float('inf')
+
+        cond_completa = _cond_seguro(self.y_mensual)
+        cond_ventana = _cond_seguro(sub_ventana)
 
         diagnostico = pd.DataFrame([
             {
                 'Muestra': f'Historial Completo (T={T_total} meses, N={N})',
-                'Ratio_T_sobre_N': round(T_total / N, 2),
-                'Numero_Condicion': round(cond_completa, 2),
-                'Estado_Numerico': 'Estable' if cond_completa < 100 else 'Mal Condicionada (Usar Shrinkage/RP)'
+                'Ratio_T_sobre_N': round(T_total / N, 2) if N > 0 else 0.0,
+                'Numero_Condicion': round(cond_completa, 2) if np.isfinite(cond_completa) else float('inf'),
+                'Estado_Numerico': 'Estable' if (np.isfinite(cond_completa) and cond_completa < 100) else 'Mal Condicionada (Usar Shrinkage/RP)'
             },
             {
-                'Muestra': f'Ventana Backtest (T={ventana_meses} meses, N={N})',
-                'Ratio_T_sobre_N': round(ventana_meses / N, 2),
-                'Numero_Condicion': round(cond_ventana, 2),
-                'Estado_Numerico': 'Estable' if cond_ventana < 100 else 'Crítica / Casi Singular (Usar Shrinkage/RP)'
+                'Muestra': f'Ventana Backtest (T={t_ventana} meses, N={N})',
+                'Ratio_T_sobre_N': round(t_ventana / N, 2) if N > 0 else 0.0,
+                'Numero_Condicion': round(cond_ventana, 2) if np.isfinite(cond_ventana) else float('inf'),
+                'Estado_Numerico': 'Estable' if (np.isfinite(cond_ventana) and cond_ventana < 100) else 'Crítica / Casi Singular (Usar Shrinkage/RP)'
             }
         ]).set_index('Muestra')
 
@@ -141,11 +156,15 @@ class RiskDiagnostics:
     def analizar_regresion_mercado(self, benchmark_diario: pd.Series) -> pd.DataFrame:
         alineado = self.y_diario.join(benchmark_diario.rename('MKT'), how='inner').dropna()
         mkt = alineado['MKT']
+        mkt_valido = len(mkt) >= 2 and float(mkt.std()) > 0
         resultados = []
 
         for ticker in self.y_diario.columns:
-            slope, intercept, r_val, p_val, _ = stats.linregress(mkt, alineado[ticker])
-            r2 = r_val ** 2
+            if mkt_valido:
+                slope, intercept, r_val, p_val, _ = stats.linregress(mkt, alineado[ticker])
+                r2 = r_val ** 2
+            else:
+                slope, intercept, r2, p_val = 0.0, 0.0, 0.0, np.nan
             resultados.append({
                 'Ticker': ticker,
                 'Alpha_Anual (%)': intercept * 252 * 100,
@@ -163,7 +182,7 @@ class RiskDiagnostics:
         T = len(self.y_mensual)
         mu_anual = self.y_mensual.mean() * 12
         vol_anual = self.y_mensual.std() * np.sqrt(12)
-        se_anual = vol_anual / np.sqrt(T / 12)
+        se_anual = vol_anual / np.sqrt(T / 12) if T > 0 else pd.Series(np.nan, index=self.y_mensual.columns)
 
         df_est = pd.DataFrame({
             'Retorno_Anual (%)': mu_anual * 100,
@@ -183,29 +202,56 @@ class RiskDiagnostics:
         start_date: str,
         rf_anual: float = 0.04
     ) -> pd.DataFrame:
-        ret_p = (self.y_mensual[pesos_base.index] @ pesos_base).rename('Portafolio_Base')
-        mu_p = ret_p.mean() * 12
-        var_p = ret_p.var() * 12
+        if not tickers_candidatos:
+            return pd.DataFrame(columns=[
+                'Beta_vs_Portafolio', 'Retorno_Requerido (%)',
+                'Retorno_Observado (%)', 'Exceso_Sobre_Umbral (%)', 'Mejora_Sharpe'
+            ]).rename_axis('Candidato')
 
-        raw = yf.download(tickers_candidatos, start=start_date, auto_adjust=True, progress=False, threads=False)['Close']
+        pesos_al = pesos_base.reindex(self.y_mensual.columns).fillna(0.0)
+        ret_p = (self.y_mensual @ pesos_al).rename('Portafolio_Base')
+
+        data_raw = yf.download(tickers_candidatos, start=start_date, auto_adjust=True, progress=False, threads=False)
+        if data_raw is None or data_raw.empty:
+            return pd.DataFrame(columns=[
+                'Beta_vs_Portafolio', 'Retorno_Requerido (%)',
+                'Retorno_Observado (%)', 'Exceso_Sobre_Umbral (%)', 'Mejora_Sharpe'
+            ]).rename_axis('Candidato')
+
+        if isinstance(data_raw.columns, pd.MultiIndex):
+            raw = data_raw['Close'] if 'Close' in data_raw.columns.get_level_values(0) else data_raw.xs('Close', axis=1, level=1)
+        elif 'Close' in data_raw.columns:
+            raw = data_raw[['Close']].rename(columns={'Close': tickers_candidatos[0]})
+        else:
+            raw = data_raw
+
         if isinstance(raw, pd.Series):
             raw = raw.to_frame(name=tickers_candidatos[0])
 
-        ret_cand_mensual = raw.resample('ME').last().pct_change().dropna()
-        alineado = ret_cand_mensual.join(ret_p, how='inner').dropna()
+        ret_cand_mensual = raw.dropna(axis=1, how='all').resample('ME').last().pct_change().dropna(how='all')
 
         evaluaciones = []
         for ticker in tickers_candidatos:
-            if ticker not in alineado.columns:
+            if ticker not in ret_cand_mensual.columns:
                 continue
-            r_x = alineado[ticker]
-            r_base = alineado['Portafolio_Base']
+            par = pd.concat([ret_cand_mensual[ticker].rename('cand'), ret_p], axis=1).dropna()
+            if len(par) < 2:
+                continue
 
-            cov_xp = np.cov(r_x, r_base)[0, 1] * 12
+            r_x = par['cand']
+            r_base = par['Portafolio_Base']
+
+            # Calcular momentos de la cartera base sobre la misma muestra alineada que el candidato
+            mu_p = float(r_base.mean() * 12)
+            var_p = float(r_base.var(ddof=1) * 12)
+            if var_p <= 1e-15:
+                continue
+
+            cov_xp = float(np.cov(r_x, r_base, ddof=1)[0, 1] * 12)
             beta_xp = cov_xp / var_p
 
             ret_requerido = rf_anual + beta_xp * (mu_p - rf_anual)
-            ret_observado = r_x.mean() * 12
+            ret_observado = float(r_x.mean() * 12)
             spread = ret_observado - ret_requerido
 
             evaluaciones.append({
@@ -217,18 +263,26 @@ class RiskDiagnostics:
                 'Mejora_Sharpe': 'SÍ (Incorporar)' if spread > 0 else 'NO (Descartar)'
             })
 
+        if not evaluaciones:
+            return pd.DataFrame(columns=[
+                'Beta_vs_Portafolio', 'Retorno_Requerido (%)',
+                'Retorno_Observado (%)', 'Exceso_Sobre_Umbral (%)', 'Mejora_Sharpe'
+            ]).rename_axis('Candidato')
+
         df_mejora = pd.DataFrame(evaluaciones).set_index('Candidato')
         df_mejora.to_excel(os.path.join(self.output_dir, 'portfolio_improvement_rule.xlsx'))
         return df_mejora
 
     def analizar_altman_zscore(self, df_fundamentales: pd.DataFrame) -> pd.DataFrame:
         df = df_fundamentales.copy()
+        ta = df['Total_Assets'].replace(0, np.nan)
+        tl = df['Total_Liabilities'].replace(0, np.nan)
 
-        df['X1_Liquidez'] = df['Working_Capital'] / df['Total_Assets']
-        df['X2_Retenidas'] = df['Retained_Earnings'] / df['Total_Assets']
-        df['X3_EBIT'] = df['EBIT'] / df['Total_Assets']
-        df['X4_Solvencia_Mkt'] = df['Market_Cap'] / df['Total_Liabilities']
-        df['X5_Rotacion'] = df['Revenue'] / df['Total_Assets']
+        df['X1_Liquidez'] = df['Working_Capital'] / ta
+        df['X2_Retenidas'] = df['Retained_Earnings'] / ta
+        df['X3_EBIT'] = df['EBIT'] / ta
+        df['X4_Solvencia_Mkt'] = df['Market_Cap'] / tl
+        df['X5_Rotacion'] = df['Revenue'] / ta
 
         df['Altman_Z_Score'] = (
             1.2 * df['X1_Liquidez'] +
@@ -342,7 +396,9 @@ class RiskDiagnostics:
             plt.close(fig)
 
     def graficar_altman_zscore(self, df_zscore: pd.DataFrame) -> None:
-        df_plot = df_zscore.dropna(subset=['Altman_Z_Score']).sort_values('Altman_Z_Score', ascending=True)
+        df_plot = df_zscore.replace([np.inf, -np.inf], np.nan).dropna(subset=['Altman_Z_Score']).sort_values('Altman_Z_Score', ascending=True)
+        if df_plot.empty:
+            return
         valores = df_plot['Altman_Z_Score']
         tickers = df_plot.index
 
@@ -358,7 +414,9 @@ class RiskDiagnostics:
         ax.axvline(2.99, color='#2ca02c', linestyle='--', linewidth=1.6, label='Umbral Zona Segura (Z = 2.99)')
         ax.bar_label(barras, fmt='%.2f', padding=5, fontsize=9, fontweight='bold')
 
-        ax.set_xlim(0, max(valores) * 1.15)
+        x_min = min(0.0, float(valores.min()) * 1.18)
+        x_max = max(3.5, float(valores.max()) * 1.15)
+        ax.set_xlim(x_min, x_max)
         ax.set_title('Diagnóstico Fundamental de Solvencia: Altman Z-Score')
         ax.set_xlabel('Altman Z-Score')
         ax.set_ylabel('Activos')
@@ -446,7 +504,9 @@ class RiskDiagnostics:
         barras_beta = ax1.barh(tickers, betas, color='#1f77b4', edgecolor='black', alpha=0.82)
         ax1.axvline(1.0, color='#d62728', linestyle='--', linewidth=1.6, label='Mercado (SPY = 1.0)')
         ax1.bar_label(barras_beta, fmt='%.2f', padding=4, fontsize=9, fontweight='bold')
-        ax1.set_xlim(0, max(betas) * 1.18)
+        beta_min = min(0.0, float(betas.min()) * 1.18) if len(betas) > 0 else 0.0
+        beta_max = max(1.2, float(betas.max()) * 1.18) if len(betas) > 0 else 1.2
+        ax1.set_xlim(beta_min, beta_max)
         ax1.set_xlabel('Sensibilidad Direccional (Beta vs. SPY)')
         ax1.set_title('Riesgo Sistemático (Beta)')
         ax1.legend(loc='lower right')
@@ -476,6 +536,8 @@ class RiskDiagnostics:
         plt.close(fig)
 
     def graficar_mejora_portafolio(self, df_mejora: pd.DataFrame) -> None:
+        if df_mejora is None or df_mejora.empty:
+            return
         df_plot = df_mejora.sort_values('Exceso_Sobre_Umbral (%)', ascending=True)
         tickers = df_plot.index
         spreads = df_plot['Exceso_Sobre_Umbral (%)']
@@ -486,8 +548,8 @@ class RiskDiagnostics:
         ax.axvline(0, color='black', linestyle='-', linewidth=1.2)
 
         ax.bar_label(barras, fmt='%+.2f%%', padding=5, fontsize=9.5, fontweight='bold')
-        margen = max(abs(spreads.min()), abs(spreads.max())) * 0.22
-        ax.set_xlim(min(0, spreads.min()) - margen, max(0, spreads.max()) + margen)
+        margen = max(max(abs(float(spreads.min())), abs(float(spreads.max()))) * 0.22, 0.5)
+        ax.set_xlim(min(0.0, float(spreads.min())) - margen, max(0.0, float(spreads.max())) + margen)
 
         ax.set_title('Portfolio Improvement Rule: Exceso sobre Retorno Requerido (Δ Sharpe)')
         ax.set_xlabel('Exceso sobre Umbral CAPM vs. Cartera Base (%)')
@@ -525,15 +587,28 @@ class RiskDiagnostics:
 
                 ca = _extraer_fila(bs, ["Current Assets", "Total Current Assets"])
                 cl = _extraer_fila(bs, ["Current Liabilities", "Total Current Liabilities"])
+                wc_directo = _extraer_fila(bs, ["Working Capital"])
                 re = _extraer_fila(bs, ["Retained Earnings"])
                 ebit = _extraer_fila(inc, ["EBIT", "Operating Income"])
                 rev = _extraer_fila(inc, ["Total Revenue", "Operating Revenue"])
 
                 mcap = info.get("marketCap", np.nan)
                 if pd.isna(mcap) or not mcap:
-                    mcap = (getattr(tk, "fast_info", {}) or {}).get("market_cap", np.nan)
+                    try:
+                        fi = getattr(tk, "fast_info", None)
+                        if fi is not None:
+                            mcap = fi.get("marketCap", np.nan)
+                            if pd.isna(mcap) or not mcap:
+                                mcap = fi.get("market_cap", np.nan)
+                    except Exception:
+                        mcap = np.nan
 
-                wc = (ca - cl) if (pd.notna(ca) and pd.notna(cl)) else 0.0
+                if pd.notna(wc_directo):
+                    wc = wc_directo
+                elif pd.notna(ca) and pd.notna(cl):
+                    wc = ca - cl
+                else:
+                    wc = 0.0
                 return {
                     "Ticker": ticker,
                     "Working_Capital": wc,
@@ -597,9 +672,15 @@ class RiskDiagnostics:
             df_fundamentales = futuro_fund.result()
             executor_fund.shutdown(wait=False)
 
+        ruta_z = os.path.join(self.output_dir, 'altman_zscore_solvencia.png')
         if df_fundamentales is not None and not df_fundamentales.empty:
             df_z = self.analizar_altman_zscore(df_fundamentales)
             self.graficar_altman_zscore(df_z)
             resultados["altman_zscore"] = df_z
+        elif os.path.exists(ruta_z):
+            try:
+                os.remove(ruta_z)
+            except OSError:
+                pass
 
         return resultados

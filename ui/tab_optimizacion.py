@@ -72,19 +72,28 @@ class TabOptimizacionView:
         col_a, col_b = st.columns(2)
         with col_a:
             modelo_dona = st.selectbox("Selecciona modelo para visualizar distribución:", df_pesos.columns)
-            serie_sel = df_pesos[modelo_dona][df_pesos[modelo_dona] > 0.005]
-            fig_pie = px.pie(
-                values=serie_sel.values, names=serie_sel.index, hole=0.45,
-                title=f"Pesos de Capital (%) - {modelo_dona}"
-            )
-            st.plotly_chart(fig_pie, width="stretch")
+            serie_mod = df_pesos[modelo_dona]
+            serie_sel = serie_mod[serie_mod > 0.005]
+            if not serie_sel.empty:
+                fig_pie = px.pie(
+                    values=serie_sel.values, names=serie_sel.index, hole=0.45,
+                    title=f"Pesos de Capital (%) - {modelo_dona}"
+                )
+                st.plotly_chart(fig_pie, width="stretch")
+                if (serie_mod < -0.001).any():
+                    st.caption("ℹ️ Las posiciones cortas (< 0%) se muestran en la tabla y barras laterales.")
+            else:
+                st.info(f"No hay posiciones largas > 0.5% para graficar en dona ({modelo_dona}).")
 
         with col_b:
-            cov_anual = self.y_mensual.cov() * 12
+            cov_anual = self.y_mensual[df_pesos.index].cov() * 12
             w_vec = df_pesos[modelo_dona].values
-            vol_port = np.sqrt(w_vec.T @ cov_anual.values @ w_vec)
-            mrc = (cov_anual.values @ w_vec) / vol_port
-            rc_pct = (w_vec * mrc) / vol_port * 100
+            vol_port = float(np.sqrt(max(float(w_vec.T @ cov_anual.values @ w_vec), 0.0)))
+            if vol_port > 0:
+                mrc = (cov_anual.values @ w_vec) / vol_port
+                rc_pct = (w_vec * mrc) / vol_port * 100
+            else:
+                rc_pct = np.zeros_like(w_vec, dtype=float)
 
             df_rc = pd.DataFrame({
                 "Activo": df_pesos.index,
@@ -98,11 +107,34 @@ class TabOptimizacionView:
             fig_rc.update_layout(template="plotly_white")
             st.plotly_chart(fig_rc, width="stretch")
 
-        fig_black_out = self._render_frontera_black()
-
-        self._mostrar_pngs_individuales_colapsados(
-            ["frontera", "frontier", "pesos", "weights", "risk_contrib", "optimizacion"], icono="📈"
+        artefactos_opt = UIDataService.generar_artefactos_optimizacion_cacheados(
+            tuple(self.tickers_validos),
+            self.start_str,
+            self.views_key,
+            self.opt_key,
+            self.y_mensual,
+            df_pesos,
+            self.rf_mensual,
+            self.output_dir,
         )
+
+        fig_black_out = self._render_frontera_black(artefactos_opt.get("df_black"))
+
+        png_bytes_opt = {
+            "frontera_eficiente": artefactos_opt.get("frontera_eficiente_bytes"),
+            "frontera_short": artefactos_opt.get("frontera_short_bytes"),
+        }
+        if png_bytes_opt["frontera_eficiente"]:
+            with st.expander("📈 Frontera Eficiente y Comparación de Modelos", expanded=True):
+                st.image(png_bytes_opt["frontera_eficiente"], width="stretch")
+        if png_bytes_opt["frontera_short"]:
+            with st.expander("📈 Impacto de Restricción de Ventas en Corto (Benninga Cap. 8)", expanded=True):
+                st.image(png_bytes_opt["frontera_short"], width="stretch")
+
+        if not png_bytes_opt["frontera_eficiente"] and not png_bytes_opt["frontera_short"]:
+            self._mostrar_pngs_individuales_colapsados(
+                ["frontera", "frontier", "pesos", "weights", "risk_contrib", "optimizacion"], icono="📈"
+            )
 
         fig_pir_out, modelo_pir_out = self._render_pir(df_pesos)
         return {
@@ -110,17 +142,23 @@ class TabOptimizacionView:
             "fig_black": fig_black_out,
             "fig_pir": fig_pir_out,
             "modelo_pir": modelo_pir_out,
+            "png_bytes_opt": png_bytes_opt,
         }
 
-    def _render_frontera_black(self):
-        ruta_black = os.path.join(config.OUTPUT_DIR, "frontera_teorema_black.xlsx")
+    def _render_frontera_black(self, df_black: pd.DataFrame | None = None):
+        ruta_black = os.path.join(self.output_dir, "frontera_teorema_black.xlsx")
         with st.expander("📈 Frontera Eficiente Interactiva (Teorema de Black — Combinación Convexa)", expanded=True):
-            if not os.path.exists(ruta_black):
-                st.info("No se encontró `frontera_teorema_black.xlsx` en la carpeta de salida.")
-                return None
+            if df_black is None or df_black.empty:
+                if not os.path.exists(ruta_black):
+                    st.info("No se encontró `frontera_teorema_black.xlsx` en la carpeta de salida.")
+                    return None
+                df_black = pd.read_excel(ruta_black)
 
             try:
-                df_black = pd.read_excel(ruta_black)
+                if df_black.empty:
+                    st.info("No hay puntos disponibles para la Frontera de Black.")
+                    return None
+
                 idx_max_sharpe = df_black["Sharpe_Ratio"].idxmax()
                 fila_opt = df_black.loc[idx_max_sharpe]
 
@@ -167,26 +205,30 @@ class TabOptimizacionView:
 
                 with col_f2:
                     fig_area = go.Figure()
+                    hay_cortos = any(df_black[act].min() < -0.05 for act in cols_activos)
                     for act in cols_activos:
-                        if df_black[act].max() > 0.1:
-                            fig_area.add_trace(
-                                go.Scatter(
-                                    x=df_black["Volatilidad_Anual (%)"],
-                                    y=df_black[act],
-                                    mode="lines",
-                                    stackgroup="one",
-                                    name=act,
-                                )
+                        if df_black[act].abs().max() > 0.1:
+                            trace_kwargs = dict(
+                                x=df_black["Volatilidad_Anual (%)"],
+                                y=df_black[act],
+                                mode="lines",
+                                name=act,
                             )
-                    fig_area.update_layout(
+                            if not hay_cortos:
+                                trace_kwargs["stackgroup"] = "one"
+                            fig_area.add_trace(go.Scatter(**trace_kwargs))
+
+                    layout_area = dict(
                         title="Transición de Pesos (%) a lo largo de la Frontera",
                         xaxis_title="Volatilidad Anual (%)",
                         yaxis_title="Asignación de Capital (%)",
-                        yaxis=dict(range=[0, 100]),
                         template="plotly_white",
                         height=430,
                         hovermode="x unified",
                     )
+                    if not hay_cortos:
+                        layout_area["yaxis"] = dict(range=[0, 100])
+                    fig_area.update_layout(**layout_area)
                     st.plotly_chart(fig_area, width="stretch")
 
                 return fig_fb
@@ -209,28 +251,41 @@ class TabOptimizacionView:
                     st.warning("⚠️ No se encontraron datos válidos para los candidatos externos ingresados.")
                     return None, None
 
-                idx_comun = self.y_mensual.index.intersection(y_m_cand.index)
-                y_base_al = self.y_mensual.loc[idx_comun]
-                y_cand_al = y_m_cand.loc[idx_comun]
-
-                w_base = df_pesos[modelo_pir_out].values
-                ret_port_m = y_base_al.values @ w_base
-                var_port_m = np.var(ret_port_m, ddof=1)
-                std_port_m = np.std(ret_port_m, ddof=1)
-                mu_port_anual = np.mean(ret_port_m) * 12.0
-                vol_port_anual = std_port_m * np.sqrt(12.0)
+                w_base = df_pesos[modelo_pir_out].reindex(self.y_mensual.columns).fillna(0.0).values
+                ret_port_s = pd.Series(
+                    self.y_mensual.values @ w_base,
+                    index=self.y_mensual.index,
+                    name="Portafolio_Base"
+                )
                 rf_anual = config.RF_ANUAL
-                sharpe_base = (mu_port_anual - rf_anual) / vol_port_anual if vol_port_anual > 0 else 0.0
+                vol_base_total = float(ret_port_s.std(ddof=1) * np.sqrt(12.0)) if len(ret_port_s) > 1 else 0.0
+                mu_base_total = float(ret_port_s.mean() * 12.0)
+                sharpe_base = (mu_base_total - rf_anual) / vol_base_total if vol_base_total > 0 else 0.0
 
                 resultados_pir = []
                 for cand in cands_validos:
-                    r_cand_m = y_cand_al[cand].values
-                    mu_cand_anual = np.mean(r_cand_m) * 12.0
-                    vol_cand_anual = np.std(r_cand_m, ddof=1) * np.sqrt(12.0)
+                    par = pd.concat([y_m_cand[cand].rename("cand"), ret_port_s], axis=1).dropna()
+                    if len(par) < 2:
+                        continue
+
+                    r_cand_m = par["cand"].values
+                    r_port_m = par["Portafolio_Base"].values
+                    var_port_m = float(np.var(r_port_m, ddof=1))
+                    if var_port_m <= 1e-15:
+                        continue
+
+                    mu_port_anual = float(np.mean(r_port_m) * 12.0)
+                    mu_cand_anual = float(np.mean(r_cand_m) * 12.0)
+                    std_cand_m = float(np.std(r_cand_m, ddof=1))
+                    vol_cand_anual = std_cand_m * np.sqrt(12.0)
                     sharpe_cand = (mu_cand_anual - rf_anual) / vol_cand_anual if vol_cand_anual > 0 else 0.0
 
-                    cov_cand_port = np.cov(r_cand_m, ret_port_m, ddof=1)[0, 1]
-                    corr_cand_port = np.corrcoef(r_cand_m, ret_port_m)[0, 1]
+                    cov_cand_port = float(np.cov(r_cand_m, r_port_m, ddof=1)[0, 1])
+                    corr_cand_port = (
+                        float(np.corrcoef(r_cand_m, r_port_m)[0, 1])
+                        if std_cand_m > 0
+                        else 0.0
+                    )
                     beta_cand_port = cov_cand_port / var_port_m
                     retorno_requerido = rf_anual + beta_cand_port * (mu_port_anual - rf_anual)
                     exceso_pct = (mu_cand_anual - retorno_requerido) * 100.0
@@ -246,6 +301,10 @@ class TabOptimizacionView:
                         "Exceso (%)": round(exceso_pct, 2),
                         "Veredicto (Δ Sharpe > 0)": "✅ Mejora Sharpe" if exceso_pct > 0 else "❌ Reduce Sharpe",
                     })
+
+                if not resultados_pir:
+                    st.warning("⚠️ No hubo suficientes meses comunes para evaluar los candidatos externos.")
+                    return None, modelo_pir_out
 
                 df_pir = pd.DataFrame(resultados_pir).sort_values(by="Exceso (%)", ascending=True)
                 colores = ["#d9534f" if x < 0 else "#4cae4c" for x in df_pir["Exceso (%)"]]

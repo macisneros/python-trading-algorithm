@@ -76,63 +76,76 @@ class BacktestEngine:
         """
         # 1. Resolver tamaño de ventana móvil (automático o fijo)
         ventana_meses = self._resolver_ventana(ventana_meses)
+        freq_meses = max(1, int(freq_meses))
 
-        # 2. Definir calendario de fechas de rebalanceo a partir del fin de la primera ventana
+        # 2. Definir calendario de meses de rebalanceo a partir del fin de la primera ventana
         fechas_reb = self.y_mensual.index[ventana_meses::freq_meses]
+        if len(fechas_reb) == 0:
+            raise ValueError("No hay suficientes observaciones mensuales para generar fechas de rebalanceo.")
+
+        # 3. Mapear cada mes de rebalanceo al primer día hábil bursátil de ese mes
+        primeros_dias_lista = []
+        periodos_diarios = self.y_diario.index.to_period('M')
+        for f_reb in fechas_reb:
+            dias_mes = self.y_diario.index[periodos_diarios == f_reb.to_period('M')]
+            if len(dias_mes) > 0:
+                primeros_dias_lista.append(dias_mes[0])
+
+        if not primeros_dias_lista:
+            raise ValueError("No se encontraron días bursátiles válidos para el periodo de backtesting.")
+
+        primeros_dias_reb = set(primeros_dias_lista)
 
         # Inicializar pesos equiponderados (1/N) antes del primer rebalanceo
-        pesos_actuales = np.array([1.0 / len(self.tickers)] * len(self.tickers))
+        pesos_actuales = np.array([1.0 / len(self.tickers)] * len(self.tickers), dtype=float)
 
-        # Acotar el periodo de evaluación diaria desde el primer rebalanceo en adelante
-        fechas_eval = self.y_diario.loc[fechas_reb[0]:].index
+        # Iniciar la evaluación diaria en el primer día hábil del primer mes de rebalanceo
+        # para que el primer rebalanceo se ejecute en el día 1 y no se pierda por usar fin de mes.
+        fechas_eval = self.y_diario.loc[primeros_dias_lista[0]:].index
         retornos_port = []
 
         turnover_acumulado = 0.0
         costo_acumulado = 0.0
         num_rebalanceos = 0
 
-        # 3. Mapear cada fecha mensual de rebalanceo al primer día hábil bursátil de ese mes
-        primeros_dias_reb = set()
-        for f_reb in fechas_reb:
-            dias_mes = self.y_diario[self.y_diario.index.to_period('M') == f_reb.to_period('M')].index
-            if len(dias_mes) > 0:
-                primeros_dias_reb.add(dias_mes[0])
-
         # 4. Bucle diario de simulación (sin look-ahead bias)
+        y_diario_al = self.y_diario[self.tickers]
+        y_mensual_al = self.y_mensual[self.tickers]
+
         for fecha in fechas_eval:
             if fecha in primeros_dias_reb:
-                # Extraer únicamente los últimos `ventana_meses` cerrados hasta la fecha actual
-                hist_m = self.y_mensual.loc[:fecha].iloc[-ventana_meses:]
+                # Extraer exclusivamente los últimos `ventana_meses` meses cerrados estrictamente antes de `fecha`
+                hist_m = y_mensual_al.loc[y_mensual_al.index < fecha].iloc[-ventana_meses:]
                 try:
-                    cov_prev = self.optimizer.method_cov
-                    if method_cov is not None:
-                        self.optimizer.method_cov = method_cov
-                    try:
-                        if modelo == 'RP':
-                            w_nuevo = self.optimizer.optimizar_risk_parity(
-                                datos_ventana=hist_m, method_cov=method_cov
-                            ).values
-                        elif modelo == 'MinRisk':
-                            w_nuevo = self.optimizer.optimizar_min_risk(
-                                datos_ventana=hist_m, permitir_cortos=permitir_cortos
-                            ).values
-                        elif modelo == 'BL' and P is not None and Q is not None:
-                            w_nuevo = self.optimizer.optimizar_black_litterman(
-                                P, Q, datos_ventana=hist_m, method_cov=method_cov, emrp_mensual=emrp_mensual
-                            ).values
-                        else:
-                            w_nuevo = self.optimizer.optimizar_sharpe(
-                                datos_ventana=hist_m, permitir_cortos=permitir_cortos
-                            ).values
-                    finally:
-                        self.optimizer.method_cov = cov_prev
+                    if len(hist_m) < 2:
+                        w_nuevo = pesos_actuales
+                    elif modelo == 'RP':
+                        w_nuevo = self.optimizer.optimizar_risk_parity(
+                            datos_ventana=hist_m, method_cov=method_cov
+                        ).reindex(self.tickers).fillna(0.0).values
+                    elif modelo == 'MinRisk':
+                        w_nuevo = self.optimizer.optimizar_min_risk(
+                            datos_ventana=hist_m, permitir_cortos=permitir_cortos, method_cov=method_cov
+                        ).reindex(self.tickers).fillna(0.0).values
+                    elif modelo == 'BL':
+                        w_nuevo = self.optimizer.optimizar_black_litterman(
+                            P, Q, datos_ventana=hist_m, method_cov=method_cov, emrp_mensual=emrp_mensual
+                        ).reindex(self.tickers).fillna(0.0).values
+                    elif modelo == 'Sharpe':
+                        w_nuevo = self.optimizer.optimizar_sharpe(
+                            datos_ventana=hist_m, permitir_cortos=permitir_cortos, method_cov=method_cov
+                        ).reindex(self.tickers).fillna(0.0).values
+                    else:
+                        raise ValueError(f"Modelo de backtesting no reconocido: {modelo}")
+                except ValueError:
+                    raise
                 except Exception:
                     w_nuevo = pesos_actuales
 
                 # Calcular rotación de cartera (turnover) y descontar costos de transacción
                 turnover = float(np.sum(np.abs(w_nuevo - pesos_actuales)))
                 costo = turnover * (self.costo_bps / 10000.0)
-                pesos_actuales = w_nuevo
+                pesos_actuales = w_nuevo.astype(float, copy=True)
 
                 turnover_acumulado += turnover
                 costo_acumulado += costo
@@ -141,12 +154,15 @@ class BacktestEngine:
                 costo = 0.0
 
             # Calcular retorno neto del portafolio en el día t
-            ret_dia = np.dot(self.y_diario.loc[fecha].values, pesos_actuales) - costo
+            r_dia = np.nan_to_num(y_diario_al.loc[fecha].values.astype(float), nan=0.0)
+            ret_dia = float(np.dot(r_dia, pesos_actuales)) - costo
             retornos_port.append(ret_dia)
 
             # Actualizar ponderaciones al cierre por deriva natural del mercado (drift diario)
-            pesos_actuales = pesos_actuales * (1.0 + self.y_diario.loc[fecha].values)
-            pesos_actuales /= np.sum(pesos_actuales)
+            pesos_drift = pesos_actuales * (1.0 + r_dia)
+            suma_drift = float(np.sum(pesos_drift))
+            if suma_drift > 1e-12 and np.isfinite(suma_drift):
+                pesos_actuales = pesos_drift / suma_drift
 
         self.resumen_costos[modelo] = {
             "Rebalanceos": num_rebalanceos,
@@ -169,17 +185,21 @@ class BacktestEngine:
         Returns:
             int: Número de meses que se utilizarán en cada ventana de estimación.
         """
-        # Si el usuario especificó un número fijo de meses, respetar ese parámetro
+        t_total = len(self.y_mensual)
+        if t_total < 2:
+            raise ValueError("Historial mensual insuficiente para backtesting (se requieren al menos 2 meses).")
+
+        # Si el usuario especificó un número fijo de meses, acotarlo para dejar al menos 1 mes OOS
         if ventana_meses is not None:
-            return ventana_meses
+            return max(1, min(int(ventana_meses), t_total - 1))
 
         # Regla empírica: al menos el doble de observaciones mensuales que activos (T >= 2 * N)
         n_activos = len(self.tickers)
         ventana_auto = max(12, n_activos * 2)
 
-        # Tope de seguridad: asegurar al menos 6 meses disponibles para evaluación Out-of-Sample
-        max_permitido = max(12, len(self.y_mensual) - 6)
-        return min(ventana_auto, max_permitido)
+        # Tope de seguridad: asegurar meses disponibles para evaluación Out-of-Sample sin exceder t_total - 1
+        max_permitido = max(1, t_total - 6) if t_total > 6 else max(1, t_total - 1)
+        return max(1, min(ventana_auto, max_permitido, t_total - 1))
 
     def calcular_equal_weight(
         self,
@@ -199,10 +219,25 @@ class BacktestEngine:
             pd.Series: Serie temporal de retornos diarios netos del benchmark interno Equal Weight.
         """
         ventana_meses = self._resolver_ventana(ventana_meses)
+        freq_meses = max(1, int(freq_meses))
         fechas_reb = self.y_mensual.index[ventana_meses::freq_meses]
-        fechas_eval = self.y_diario.loc[fechas_reb[0]:].index
+        if len(fechas_reb) == 0:
+            raise ValueError("No hay suficientes observaciones mensuales para generar fechas de rebalanceo.")
 
-        w_objetivo = np.array([1.0 / len(self.tickers)] * len(self.tickers))
+        primeros_dias_lista = []
+        periodos_diarios = self.y_diario.index.to_period('M')
+        for f_reb in fechas_reb:
+            dias_mes = self.y_diario.index[periodos_diarios == f_reb.to_period('M')]
+            if len(dias_mes) > 0:
+                primeros_dias_lista.append(dias_mes[0])
+
+        if not primeros_dias_lista:
+            raise ValueError("No se encontraron días bursátiles válidos para Equal Weight.")
+
+        primeros_dias_reb = set(primeros_dias_lista)
+        fechas_eval = self.y_diario.loc[primeros_dias_lista[0]:].index
+
+        w_objetivo = np.array([1.0 / len(self.tickers)] * len(self.tickers), dtype=float)
         pesos_actuales = w_objetivo.copy()
         retornos_ew = []
 
@@ -210,12 +245,7 @@ class BacktestEngine:
         costo_acumulado = 0.0
         num_rebalanceos = 0
 
-        primeros_dias_reb = set()
-        for f_reb in fechas_reb:
-            dias_mes = self.y_diario[self.y_diario.index.to_period('M') == f_reb.to_period('M')].index
-            if len(dias_mes) > 0:
-                primeros_dias_reb.add(dias_mes[0])
-
+        y_diario_al = self.y_diario[self.tickers]
         for fecha in fechas_eval:
             if fecha in primeros_dias_reb:
                 turnover = float(np.sum(np.abs(w_objetivo - pesos_actuales)))
@@ -228,11 +258,14 @@ class BacktestEngine:
             else:
                 costo = 0.0
 
-            ret_dia = np.dot(self.y_diario.loc[fecha].values, pesos_actuales) - costo
+            r_dia = np.nan_to_num(y_diario_al.loc[fecha].values.astype(float), nan=0.0)
+            ret_dia = float(np.dot(r_dia, pesos_actuales)) - costo
             retornos_ew.append(ret_dia)
 
-            pesos_actuales = pesos_actuales * (1.0 + self.y_diario.loc[fecha].values)
-            pesos_actuales /= np.sum(pesos_actuales)
+            pesos_drift = pesos_actuales * (1.0 + r_dia)
+            suma_drift = float(np.sum(pesos_drift))
+            if suma_drift > 1e-12 and np.isfinite(suma_drift):
+                pesos_actuales = pesos_drift / suma_drift
 
         self.resumen_costos["Equal Weight"] = {
             "Rebalanceos": num_rebalanceos,

@@ -13,11 +13,14 @@ Implementa los motores de optimización estática y analítica del sistema:
 import os
 import io
 import contextlib
+import threading
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import riskfolio as rp
 from scipy import stats
+
+_STDOUT_LOCK = threading.Lock()
 
 
 class PortfolioOptimizer:
@@ -59,7 +62,8 @@ class PortfolioOptimizer:
     def _crear_portafolio_base(
         self,
         datos_ventana: pd.DataFrame,
-        permitir_cortos: bool = False
+        permitir_cortos: bool = False,
+        method_cov: str = None
     ) -> rp.Portfolio:
         """
         Instancia y calibra un objeto base `rp.Portfolio` de Riskfolio-Lib con los
@@ -69,12 +73,15 @@ class PortfolioOptimizer:
             datos_ventana (pd.DataFrame): Ventana de retornos mensuales a utilizar.
             permitir_cortos (bool, optional): Si es True, habilita posiciones cortas
                 (hasta 100% corto y 200% largo). Si es False, impone restricción Long-Only.
+            method_cov (str, optional): Estimador de covarianza temporal sin mutar el estado
+                de la instancia (thread-safe).
 
         Returns:
             rp.Portfolio: Objeto de portafolio listo para ejecutar el solver.
         """
+        cov_uso = self.method_cov if method_cov is None else method_cov
         port = rp.Portfolio(returns=datos_ventana)
-        port.assets_stats(method_mu='hist', method_cov=self.method_cov)
+        port.assets_stats(method_mu='hist', method_cov=cov_uso)
         port.alpha = 0.05
 
         if permitir_cortos:
@@ -84,10 +91,26 @@ class PortfolioOptimizer:
 
         return port
 
+    @staticmethod
+    def _extraer_pesos_seguros(w, columns: pd.Index) -> pd.Series | None:
+        """Valida el resultado devuelto por Riskfolio-Lib y extrae la serie de pesos."""
+        if w is None or not isinstance(w, pd.DataFrame) or w.empty or 'weights' not in w.columns:
+            return None
+        serie = w['weights'].reindex(columns)
+        if serie.isna().any() or not np.isfinite(serie.values).all():
+            return None
+        return serie
+
+    @staticmethod
+    def _pesos_equiponderados(columns: pd.Index) -> pd.Series:
+        n = len(columns)
+        return pd.Series([1.0 / n] * n, index=columns, name='weights')
+
     def optimizar_sharpe(
         self,
         datos_ventana: pd.DataFrame = None,
-        permitir_cortos: bool = False
+        permitir_cortos: bool = False,
+        method_cov: str = None
     ) -> pd.Series:
         """
         Calcula el portafolio tangente que maximiza el Ratio de Sharpe clásico (Media-Varianza).
@@ -96,19 +119,28 @@ class PortfolioOptimizer:
             datos_ventana (pd.DataFrame, optional): Subconjunto de datos (usado en rolling
                 backtest). Si es None, emplea todo `self.y_mensual`.
             permitir_cortos (bool, optional): Habilita o restringe ventas en corto.
+            method_cov (str, optional): Estimador de covarianza opcional (thread-safe).
 
         Returns:
             pd.Series: Ponderaciones óptimas indexadas por ticker.
         """
         df = self.y_mensual if datos_ventana is None else datos_ventana
-        port = self._crear_portafolio_base(df, permitir_cortos=permitir_cortos)
+        port = self._crear_portafolio_base(df, permitir_cortos=permitir_cortos, method_cov=method_cov)
         w = port.optimization(model='Classic', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=True)
-        return w['weights']
+        pesos = self._extraer_pesos_seguros(w, df.columns)
+        if pesos is not None:
+            return pesos
+
+        # Fallback: cuando todos los retornos esperados están bajo Rf o el solver falla, usar MinRisk / 1/N
+        w_fallback = port.optimization(model='Classic', rm='MV', obj='MinRisk', rf=self.rf_mensual, hist=True)
+        pesos_fb = self._extraer_pesos_seguros(w_fallback, df.columns)
+        return pesos_fb if pesos_fb is not None else self._pesos_equiponderados(df.columns)
 
     def optimizar_min_risk(
         self,
         datos_ventana: pd.DataFrame = None,
-        permitir_cortos: bool = False
+        permitir_cortos: bool = False,
+        method_cov: str = None
     ) -> pd.Series:
         """
         Calcula el Portafolio de Mínima Varianza Global (GMVP) minimizando la volatilidad
@@ -117,14 +149,16 @@ class PortfolioOptimizer:
         Args:
             datos_ventana (pd.DataFrame, optional): Subconjunto de datos históricos.
             permitir_cortos (bool, optional): Habilita o restringe ventas en corto.
+            method_cov (str, optional): Estimador de covarianza opcional (thread-safe).
 
         Returns:
             pd.Series: Ponderaciones óptimas indexadas por ticker.
         """
         df = self.y_mensual if datos_ventana is None else datos_ventana
-        port = self._crear_portafolio_base(df, permitir_cortos=permitir_cortos)
+        port = self._crear_portafolio_base(df, permitir_cortos=permitir_cortos, method_cov=method_cov)
         w = port.optimization(model='Classic', rm='MV', obj='MinRisk', rf=self.rf_mensual, hist=True)
-        return w['weights']
+        pesos = self._extraer_pesos_seguros(w, df.columns)
+        return pesos if pesos is not None else self._pesos_equiponderados(df.columns)
 
     def optimizar_risk_parity(
             self,
@@ -132,15 +166,10 @@ class PortfolioOptimizer:
             method_cov: str = None
     ) -> pd.Series:
         df = self.y_mensual if datos_ventana is None else datos_ventana
-        cov_previo = self.method_cov
-        if method_cov is not None:
-            self.method_cov = method_cov
-        try:
-            port = self._crear_portafolio_base(df, permitir_cortos=False)
-            w = port.rp_optimization(model='Classic', rm='MV', rf=self.rf_mensual, b=None, hist=True)
-            return w['weights']
-        finally:
-            self.method_cov = cov_previo
+        port = self._crear_portafolio_base(df, permitir_cortos=False, method_cov=method_cov)
+        w = port.rp_optimization(model='Classic', rm='MV', rf=self.rf_mensual, b=None, hist=True)
+        pesos = self._extraer_pesos_seguros(w, df.columns)
+        return pesos if pesos is not None else self._pesos_equiponderados(df.columns)
 
     def optimizar_black_litterman(
         self,
@@ -154,35 +183,45 @@ class PortfolioOptimizer:
         n = df.shape[1]
 
         if P is None or Q is None or P.empty or Q.empty:
-            return pd.Series([1.0 / n] * n, index=df.columns, name='weights')
+            return self._pesos_equiponderados(df.columns)
 
-        cov_previo = self.method_cov
-        if method_cov is not None:
-            self.method_cov = method_cov
-        try:
-            port = self._crear_portafolio_base(df, permitir_cortos=False)
-            w_eq = pd.DataFrame([1.0 / n] * n, index=df.columns, columns=['Weights'])
+        # Alinear columnas de P al orden exacto de df y descartar filas sin exposición
+        P_al = P.reindex(columns=df.columns, fill_value=0.0).reset_index(drop=True)
+        Q_al = Q.reset_index(drop=True)
+        mascara_valida = (P_al.abs().sum(axis=1) > 0)
+        if not mascara_valida.any():
+            return self._pesos_equiponderados(df.columns)
+        P_al = P_al.loc[mascara_valida].reset_index(drop=True)
+        Q_al = Q_al.loc[mascara_valida].reset_index(drop=True)
 
-            cov_matrix = port.cov.values
-            w_vec = w_eq.values.flatten()
-            var_eq = float(w_vec.T @ cov_matrix @ w_vec)
-            emrp_uso = self.emrp_mensual if emrp_mensual is None else emrp_mensual
-            delta_estructural = emrp_uso / var_eq if var_eq > 0 else 2.5
+        port = self._crear_portafolio_base(df, permitir_cortos=False, method_cov=method_cov)
+        w_eq = pd.DataFrame([1.0 / n] * n, index=df.columns, columns=['Weights'])
 
+        cov_matrix = port.cov.values
+        w_vec = w_eq.values.flatten()
+        var_eq = float(w_vec.T @ cov_matrix @ w_vec)
+        emrp_uso = self.emrp_mensual if emrp_mensual is None else emrp_mensual
+        delta_estructural = emrp_uso / var_eq if var_eq > 0 else 2.5
+
+        with _STDOUT_LOCK:
             with contextlib.redirect_stdout(io.StringIO()):
                 port.blacklitterman_stats(
-                    P=P,
-                    Q=Q,
+                    P=P_al,
+                    Q=Q_al,
                     rf=self.rf_mensual,
                     w=w_eq,
                     delta=delta_estructural,
                     eq=True
                 )
 
-            w = port.optimization(model='BL', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=False)
-            return w['weights']
-        finally:
-            self.method_cov = cov_previo
+        w = port.optimization(model='BL', rm='MV', obj='Sharpe', rf=self.rf_mensual, hist=False)
+        pesos = self._extraer_pesos_seguros(w, df.columns)
+        if pesos is not None:
+            return pesos
+
+        w_fallback = port.optimization(model='BL', rm='MV', obj='MinRisk', rf=self.rf_mensual, hist=False)
+        pesos_fb = self._extraer_pesos_seguros(w_fallback, df.columns)
+        return pesos_fb if pesos_fb is not None else self._pesos_equiponderados(df.columns)
 
     # =========================================================================
     # MÉTODOS ANALÍTICOS BASADOS EN BENNINGA CAP. 9 (PROPOSICIONES 1 A 5)
@@ -215,8 +254,26 @@ class PortfolioOptimizer:
 
         # Resolver el sistema lineal Sigma * z = (mu - c) y normalizar pesos para sumar 1
         exceso = mu_anual - constante_c_anual
-        z = np.linalg.solve(cov_anual, exceso)
-        w_analitico = z / np.sum(z)
+        try:
+            z = np.linalg.solve(cov_anual, exceso)
+        except np.linalg.LinAlgError:
+            z = np.linalg.pinv(cov_anual) @ exceso
+
+        suma_z = float(np.sum(z))
+        if abs(suma_z) < 1e-12:
+            # Caso degenerado (c coincide con el retorno del GMVP): usar GMVP analítico
+            unos = np.ones(len(mu_anual))
+            try:
+                z_gmvp = np.linalg.solve(cov_anual, unos)
+            except np.linalg.LinAlgError:
+                z_gmvp = np.linalg.pinv(cov_anual) @ unos
+            suma_gmvp = float(np.sum(z_gmvp))
+            w_analitico = (
+                z_gmvp / suma_gmvp if abs(suma_gmvp) >= 1e-12
+                else np.full(len(mu_anual), 1.0 / len(mu_anual))
+            )
+        else:
+            w_analitico = z / suma_z
 
         return pd.Series(w_analitico, index=self.y_mensual.columns, name='Envolvente_Analitico')
 
@@ -239,11 +296,14 @@ class PortfolioOptimizer:
         mu_anual = self.y_mensual.mean().values * 12
         cov_anual = self.y_mensual.cov().values * 12
 
-        # Obtener dos portafolios base sobre la envolvente (c1 = 0 y c2 = rf)
+        # Obtener dos portafolios base distintos sobre la envolvente (c1 = 0 y c2 != 0)
+        c2 = self.rf_mensual * 12
+        if abs(c2) < 1e-6:
+            c2 = 0.05
         w_c0 = self.resolver_envolvente_analitica(constante_c_anual=0.0).values
-        w_crf = self.resolver_envolvente_analitica(constante_c_anual=self.rf_mensual * 12).values
+        w_crf = self.resolver_envolvente_analitica(constante_c_anual=c2).values
 
-        wp = w_eficiente.values
+        wp = w_eficiente.reindex(self.y_mensual.columns).fillna(0.0).values
         cov_p_c0 = float(wp.T @ cov_anual @ w_c0)
         cov_p_crf = float(wp.T @ cov_anual @ w_crf)
 
@@ -256,7 +316,7 @@ class PortfolioOptimizer:
 
         w_zb = alpha * w_c0 + (1.0 - alpha) * w_crf
         mu_zb = float(w_zb @ mu_anual)
-        vol_zb = float(np.sqrt(max(w_zb.T @ cov_anual @ w_zb, 0.0)))
+        vol_zb = float(np.sqrt(max(float(w_zb.T @ cov_anual @ w_zb), 0.0)))
         cov_check = float(wp.T @ cov_anual @ w_zb)
 
         return {
@@ -289,17 +349,23 @@ class PortfolioOptimizer:
         resultados = []
 
         for modelo in pesos_modelos.columns:
-            wp = pesos_modelos[modelo].values
+            wp = pesos_modelos[modelo].reindex(self.y_mensual.columns).fillna(0.0).values
             var_p = float(wp.T @ cov_anual @ wp)
             mu_p = float(wp @ mu_activos)
 
-            # Calcular la beta interna de cada activo i respecto al portafolio evaluado P
-            cov_i_p = cov_anual @ wp
-            betas_i_p = cov_i_p / var_p
+            if var_p <= 1e-15:
+                slope, intercept, r2_eficiencia = 0.0, mu_p, 0.0
+            else:
+                # Calcular la beta interna de cada activo i respecto al portafolio evaluado P
+                cov_i_p = cov_anual @ wp
+                betas_i_p = cov_i_p / var_p
 
-            # Regresión transversal de retornos esperados contra betas respecto a P
-            slope, intercept, r_val, p_val, _ = stats.linregress(betas_i_p, mu_activos)
-            r2_eficiencia = (r_val ** 2) * 100
+                # En el GMVP exacto todas las betas respecto a P son iguales a 1.0
+                if np.ptp(betas_i_p) < 1e-12:
+                    slope, intercept, r2_eficiencia = 0.0, mu_p, 0.0
+                else:
+                    slope, intercept, r_val, _, _ = stats.linregress(betas_i_p, mu_activos)
+                    r2_eficiencia = (r_val ** 2) * 100
 
             resultados.append({
                 'Modelo': modelo,
@@ -343,7 +409,8 @@ class PortfolioOptimizer:
         mu_vec = self.y_mensual.mean().values * 12
         cov_mat = self.y_mensual.cov().values * 12
 
-        wx, wy = w_x.values, w_y.values
+        wx = w_x.reindex(self.y_mensual.columns).fillna(0.0).values
+        wy = w_y.reindex(self.y_mensual.columns).fillna(0.0).values
         mu_x, mu_y = float(wx @ mu_vec), float(wy @ mu_vec)
         var_x, var_y = float(wx.T @ cov_mat @ wx), float(wy.T @ cov_mat @ wy)
         cov_xy = float(wx.T @ cov_mat @ wy)
@@ -389,33 +456,38 @@ class PortfolioOptimizer:
         def _extraer_curva(permitir_cortos: bool):
             port = self._crear_portafolio_base(self.y_mensual, permitir_cortos=permitir_cortos)
             w_front = port.efficient_frontier(model='Classic', rm='MV', points=n_puntos, rf=self.rf_mensual, hist=True)
+            if w_front is None or w_front.empty:
+                return [], [], 0.0
             rets, vols, sharpes = [], [], []
             for col in w_front.columns:
-                w = w_front[col].values
+                w = w_front[col].reindex(self.y_mensual.columns).fillna(0.0).values
                 r = float(w @ mu_vec)
-                v = float(np.sqrt(w.T @ cov_mat @ w))
+                v = float(np.sqrt(max(float(w.T @ cov_mat @ w), 0.0)))
                 rets.append(r * 100)
                 vols.append(v * 100)
                 sharpes.append((r - rf_anual) / v if v > 0 else 0.0)
-            return vols, rets, max(sharpes)
+            return vols, rets, (max(sharpes) if sharpes else 0.0)
 
         vols_long, rets_long, max_sh_long = _extraer_curva(permitir_cortos=False)
         vols_short, rets_short, max_sh_short = _extraer_curva(permitir_cortos=True)
 
-        plt.figure(figsize=(9, 6))
-        plt.plot(vols_short, rets_short, linestyle='--', color='#d62728', linewidth=2,
-                 label=f'Con Ventas en Corto (Max Sharpe: {max_sh_short:.2f})')
-        plt.plot(vols_long, rets_long, linestyle='-', color='#1f77b4', linewidth=2.5,
-                 label=f'Restringida Long-Only (Max Sharpe: {max_sh_long:.2f})')
+        fig, ax = plt.subplots(figsize=(9, 6))
+        if vols_short:
+            ax.plot(vols_short, rets_short, linestyle='--', color='#d62728', linewidth=2,
+                    label=f'Con Ventas en Corto (Max Sharpe: {max_sh_short:.2f})')
+        if vols_long:
+            ax.plot(vols_long, rets_long, linestyle='-', color='#1f77b4', linewidth=2.5,
+                    label=f'Restringida Long-Only (Max Sharpe: {max_sh_long:.2f})')
 
-        plt.title('Impacto de Restricción de Ventas en Corto (Benninga Cap. 8)')
-        plt.xlabel('Volatilidad Anualizada (%)')
-        plt.ylabel('Retorno Esperado Anualizado (%)')
-        plt.grid(alpha=0.3)
-        plt.legend()
-        plt.tight_layout()
-        plt.savefig(os.path.join(self.output_dir, 'comparacion_fronteras_short_sales.png'), dpi=300)
-        plt.close()
+        ax.set_title('Impacto de Restricción de Ventas en Corto (Benninga Cap. 8)')
+        ax.set_xlabel('Volatilidad Anualizada (%)')
+        ax.set_ylabel('Retorno Esperado Anualizado (%)')
+        ax.grid(alpha=0.3)
+        if vols_short or vols_long:
+            ax.legend()
+        fig.tight_layout()
+        fig.savefig(os.path.join(self.output_dir, 'comparacion_fronteras_short_sales.png'), dpi=300)
+        plt.close(fig)
 
     def comparar_y_exportar_modelos(self, P: pd.DataFrame, Q: pd.DataFrame) -> pd.DataFrame:
         """
@@ -457,8 +529,11 @@ class PortfolioOptimizer:
         }
 
         for archivo, (pesos, titulo) in modelos_dona.items():
+            pesos_pos = pesos[pesos > 0]
+            if pesos_pos.empty:
+                continue
             ax_pie = rp.plot_pie(
-                w=pesos.to_frame('weights'),
+                w=pesos_pos.to_frame('weights'),
                 title=titulo,
                 others=0.03,
                 nrow=25,
@@ -466,12 +541,29 @@ class PortfolioOptimizer:
             )
             fig_pie = ax_pie.figure if hasattr(ax_pie, 'figure') else plt.gcf()
             fig_pie.savefig(os.path.join(carpeta_opt, archivo), dpi=300, bbox_inches='tight')
-            plt.close('all')
+            plt.close(fig_pie)
 
         # 2. Frontera eficiente clásica + los 4 modelos comparados en el mismo plano
+        self.graficar_frontera_modelos(tabla_pesos)
+
+        # 3. Reportes adicionales de Benninga Cap. 8 y Cap. 9
+        self.reconstruir_frontera_black(w_x=w_sharpe, w_y=w_min, n_puntos=25)
+        self.comparar_fronteras_restriccion(n_puntos=35)
+        self.auditar_eficiencia_mv(tabla_pesos)
+
+        return tabla_pesos
+
+    def graficar_frontera_modelos(self, tabla_pesos: pd.DataFrame) -> str | None:
+        """
+        Grafica la Frontera Eficiente clásica superponiendo los modelos en `tabla_pesos`
+        y guarda `frontera_eficiente.png` en `self.output_dir`.
+        """
         port = self._crear_portafolio_base(self.y_mensual, permitir_cortos=False)
         frontier = port.efficient_frontier(model='Classic', rm='MV', points=40, rf=self.rf_mensual, hist=True)
+        if frontier is None or frontier.empty:
+            return None
 
+        w_sharpe = tabla_pesos['Max_Sharpe'].reindex(self.y_mensual.columns).fillna(0.0)
         ax = rp.plot_frontier(
             w_frontier=frontier,
             mu=port.mu,
@@ -490,15 +582,17 @@ class PortfolioOptimizer:
         cov_anual = port.cov.values * 12
 
         otros_modelos = [
-            (w_min, 'Mínimo Riesgo (MinRisk)', 'o', 'dodgerblue'),
-            (w_rp, 'Risk Parity (Paridad de Riesgo)', 's', 'darkorange'),
-            (w_bl, 'Black-Litterman (Max Sharpe)', '^', 'purple')
+            ('Min_Risk', 'Mínimo Riesgo (MinRisk)', 'o', 'dodgerblue'),
+            ('Risk_Parity', 'Risk Parity (Paridad de Riesgo)', 's', 'darkorange'),
+            ('Black_Litterman', 'Black-Litterman (Max Sharpe)', '^', 'purple')
         ]
 
-        for pesos, nombre, marcador, color in otros_modelos:
-            w_vec = pesos.values.flatten()
+        for col_mod, nombre, marcador, color in otros_modelos:
+            if col_mod not in tabla_pesos.columns:
+                continue
+            w_vec = tabla_pesos[col_mod].reindex(self.y_mensual.columns).fillna(0.0).values.flatten()
             ret_p = float(w_vec @ mu_anual)
-            riesgo_p = float((w_vec @ cov_anual @ w_vec) ** 0.5)
+            riesgo_p = float(np.sqrt(max(float(w_vec @ cov_anual @ w_vec), 0.0)))
             ax.scatter(
                 riesgo_p, ret_p,
                 marker=marcador,
@@ -511,14 +605,9 @@ class PortfolioOptimizer:
             )
 
         ax.legend(loc='upper left', frameon=True)
-        plt.title('Frontera Eficiente y Comparación de Modelos (Anualizado)')
+        ax.set_title('Frontera Eficiente y Comparación de Modelos (Anualizado)')
         fig_frontier = ax.figure if hasattr(ax, 'figure') else plt.gcf()
-        fig_frontier.savefig(os.path.join(self.output_dir, 'frontera_eficiente.png'), dpi=300)
-        plt.close('all')
-
-        # 3. Reportes adicionales de Benninga Cap. 8 y Cap. 9
-        self.reconstruir_frontera_black(w_x=w_sharpe, w_y=w_min, n_puntos=25)
-        self.comparar_fronteras_restriccion(n_puntos=35)
-        self.auditar_eficiencia_mv(tabla_pesos)
-
-        return tabla_pesos
+        ruta_out = os.path.join(self.output_dir, 'frontera_eficiente.png')
+        fig_frontier.savefig(ruta_out, dpi=300)
+        plt.close(fig_frontier)
+        return ruta_out

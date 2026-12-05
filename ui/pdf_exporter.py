@@ -20,18 +20,21 @@ from ui.state_manager import StateManager
 @st.cache_data(ttl=3600, show_spinner=False)
 def _render_histograma_mpl(ticker_act: str, serie_retornos: pd.Series) -> bytes:
     ret_p = serie_retornos.dropna() * 100
-    m_v, med_v, v95_v = ret_p.mean(), ret_p.median(), np.percentile(ret_p, 5)
-
     fig, ax = plt.subplots(figsize=(5.8, 3.4), dpi=130)
-    ax.hist(ret_p, bins=15, color="#66bb6a", edgecolor="black", linewidth=0.8)
-    ax.axvline(m_v, color="#1f77b4", linewidth=1.8, label=f"Media: {m_v:.2f}%")
-    ax.axvline(med_v, color="#ff9800", linestyle="--", linewidth=1.8, label=f"Mediana: {med_v:.2f}%")
-    ax.axvline(v95_v, color="#d32f2f", linestyle=":", linewidth=1.8, label=f"VaR 95%: {v95_v:.2f}%")
-    ax.set_title(f"Histograma Mensual - {ticker_act}", fontsize=10, fontweight="bold")
-    ax.set_xlabel("Retorno (%)", fontsize=8.5)
-    ax.set_ylabel("Meses", fontsize=8.5)
-    ax.legend(fontsize=7.5, loc="upper right")
-    ax.grid(axis="y", alpha=0.25)
+    if ret_p.empty:
+        ax.text(0.5, 0.5, "Sin datos", ha="center", va="center", fontsize=10)
+        ax.set_title(f"Histograma Mensual - {ticker_act}", fontsize=10, fontweight="bold")
+    else:
+        m_v, med_v, v95_v = float(ret_p.mean()), float(ret_p.median()), float(np.percentile(ret_p, 5))
+        ax.hist(ret_p, bins=15, color="#66bb6a", edgecolor="black", linewidth=0.8)
+        ax.axvline(m_v, color="#1f77b4", linewidth=1.8, label=f"Media: {m_v:.2f}%")
+        ax.axvline(med_v, color="#ff9800", linestyle="--", linewidth=1.8, label=f"Mediana: {med_v:.2f}%")
+        ax.axvline(v95_v, color="#d32f2f", linestyle=":", linewidth=1.8, label=f"VaR 95%: {v95_v:.2f}%")
+        ax.set_title(f"Histograma Mensual - {ticker_act}", fontsize=10, fontweight="bold")
+        ax.set_xlabel("Retorno (%)", fontsize=8.5)
+        ax.set_ylabel("Meses", fontsize=8.5)
+        ax.legend(fontsize=7.5, loc="upper right")
+        ax.grid(axis="y", alpha=0.25)
     fig.tight_layout()
 
     buf = io.BytesIO()
@@ -46,20 +49,57 @@ def _render_dona_mpl(mod_nombre: str, pesos_serie: pd.Series) -> bytes:
     colores = list(plt.cm.tab10.colors) + list(plt.cm.Set3.colors)
 
     fig, ax = plt.subplots(figsize=(5.8, 3.6), dpi=130)
-    _, _, autotexts = ax.pie(
-        s.values,
-        labels=s.index,
-        autopct="%1.1f%%",
-        pctdistance=0.78,
-        startangle=90,
-        colors=colores[:len(s)],
-        wedgeprops=dict(width=0.45, edgecolor="white", linewidth=1.0),
-        textprops=dict(fontsize=8),
-    )
-    for at in autotexts:
-        at.set_fontsize(7.2)
-        at.set_color("#111111")
-    ax.axis("equal")
+    if s.empty:
+        s_abs = pesos_serie.abs()
+        s = s_abs[s_abs > 0.005]
+    if s.empty:
+        ax.text(0.5, 0.5, "Sin posiciones > 0.5%", ha="center", va="center", fontsize=10)
+        ax.axis("off")
+    else:
+        paleta_uso = [colores[i % len(colores)] for i in range(len(s))]
+        _, _, autotexts = ax.pie(
+            s.values,
+            labels=s.index,
+            autopct="%1.1f%%",
+            pctdistance=0.78,
+            startangle=90,
+            colors=paleta_uso,
+            wedgeprops=dict(width=0.45, edgecolor="white", linewidth=1.0),
+            textprops=dict(fontsize=8),
+        )
+        for at in autotexts:
+            at.set_fontsize(7.2)
+            at.set_color("#111111")
+        ax.axis("equal")
+    fig.tight_layout()
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=130)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _render_correlacion_mpl(tickers_tuple: tuple[str, ...], start_str: str, _y_mensual: pd.DataFrame) -> bytes:
+    corr = _y_mensual.corr()
+    if corr.empty:
+        return b""
+    mask = np.triu(np.ones_like(corr, dtype=bool), k=1)
+    corr_vis = corr.where(~mask)
+    n = len(corr.columns)
+    fig, ax = plt.subplots(figsize=(7.2, 5.4), dpi=130)
+    im = ax.imshow(corr_vis.values, cmap="coolwarm", vmin=-1.0, vmax=1.0, aspect="auto")
+    ax.set_xticks(range(n))
+    ax.set_yticks(range(n))
+    ax.set_xticklabels(corr.columns, rotation=45, ha="right", fontsize=8)
+    ax.set_yticklabels(corr.columns, fontsize=8)
+    for i in range(n):
+        for j in range(n):
+            val = corr_vis.values[i, j]
+            if pd.notna(val):
+                ax.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=7.2, color="#111111")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    ax.set_title("Matriz de Correlacion Mensual (Pearson)", fontsize=10.5, fontweight="bold")
     fig.tight_layout()
 
     buf = io.BytesIO()
@@ -183,14 +223,16 @@ def _render_plotly_como_mpl(_fig, cache_key: str, titulo_fallback: str = "") -> 
             if isinstance(x_arr[0], str) and len(x_arr[0]) >= 10 and x_arr[0][4] == "-":
                 x_plot = pd.to_datetime(x_arr)
             else:
-                x_plot = x_arr
+                x_num = pd.to_numeric(pd.Series(x_arr), errors="coerce")
+                x_plot = x_num.to_numpy() if not x_num.isna().all() else x_arr
         except Exception:
             x_plot = x_arr
 
         if t_type in ("scatter", "scattergl"):
             modo = str(traza.mode or "lines")
             if "lines" in modo:
-                ax.plot(x_plot, y_num, label=nombre, color=color, linewidth=1.6)
+                marker_kw = {"marker": "o", "markersize": 4} if "markers" in modo else {}
+                ax.plot(x_plot, y_num, label=nombre, color=color, linewidth=1.6, **marker_kw)
             else:
                 ax.scatter(
                     x_plot, y_num, label=nombre, color=color,
@@ -247,8 +289,10 @@ class PDFReportExporter:
             candidatos_sel = params["candidatos_sel"]
             y_mensual = contexto["y_mensual"]
             df_pesos = contexto["df_pesos"]
-            modelo_tactico = contexto["modelo_tactico"]
+            modelo_tactico = contexto.get("modelo_tactico", "N/A")
             tableros_todos = contexto.get("tableros_todos", {})
+            views_activas = contexto.get("views_activas_finales", [])
+            opt_ind = params.get("opt_independientes", {})
 
             parametros_ui = {
                 "Universo de Activos": ", ".join(tickers_sel),
@@ -264,16 +308,11 @@ class PDFReportExporter:
 
             df_stats_todos = self._calcular_tabla_estadisticas(tickers_sel, y_mensual)
 
-            # A) Distribuciones mensuales (Matplotlib rápido + caché)
+            # A) Distribuciones mensuales frescas desde y_mensual actual (evita PNGs obsoletos en disco)
             distribuciones_todos = []
             for t in tickers_sel:
-                ruta_h = os.path.join(config.OUTPUT_DIR, "distribuciones", f"histograma_{t}.png")
-                if os.path.exists(ruta_h):
-                    with open(ruta_h, "rb") as f_img:
-                        distribuciones_todos.append((f"Distribucion Mensual - {t}", f_img.read()))
-                else:
-                    img_bytes = _render_histograma_mpl(t, y_mensual[t])
-                    distribuciones_todos.append((f"Distribucion Mensual - {t}", img_bytes))
+                img_bytes = _render_histograma_mpl(t, y_mensual[t])
+                distribuciones_todos.append((f"Distribucion Mensual - {t}", img_bytes))
 
             # B) Donas por modelo (Matplotlib rápido + caché)
             donas_todos_modelos = []
@@ -281,8 +320,14 @@ class PDFReportExporter:
                 img_bytes = _render_dona_mpl(mod_nombre, df_pesos[mod_nombre])
                 donas_todos_modelos.append((f"Pesos de Capital (%) - {mod_nombre}", img_bytes))
 
-            # C) Gráficas principales de la UI (Matplotlib rápido + caché, sin Kaleido)
-            clave_cache = f"{','.join(tickers_sel)}_{params['start_date']}_{params['freq_reb']}_{params['costo_bps']}"
+            # C) Gráficas principales de la UI (Matplotlib rápido + caché completo por todos los parámetros)
+            firma_views = str([(v.get("tipo"), v.get("activo_1"), v.get("activo_2"), v.get("retorno")) for v in views_activas])
+            firma_opt = str(sorted(opt_ind.items()))
+            firma_cands = ",".join(candidatos_sel)
+            clave_cache = (
+                f"{','.join(tickers_sel)}_{params['start_date']}_{params['freq_reb']}_{params['costo_bps']}"
+                f"_{firma_views}_{firma_opt}_{firma_cands}"
+            )
             figuras_bytes_ui = []
 
             for titulo_p, fig_p in [
@@ -305,7 +350,7 @@ class PDFReportExporter:
             ])
             if contexto.get("fig_pir") is not None:
                 figuras_restantes.append(
-                    (f"Portfolio Improvement Rule - Base: {contexto['modelo_pir']}", contexto["fig_pir"])
+                    (f"Portfolio Improvement Rule - Base: {contexto.get('modelo_pir', '')}", contexto["fig_pir"])
                 )
 
             for titulo_r, fig_r in figuras_restantes:
@@ -313,7 +358,9 @@ class PDFReportExporter:
                     img_mpl = _render_plotly_como_mpl(fig_r, f"{clave_cache}_{titulo_r}", titulo_r)
                     figuras_bytes_ui.append((titulo_r, img_mpl))
 
-            imagenes_png_ui = self._recopilar_pngs()
+            imagenes_png_bytes_ui = self._recopilar_imagenes_diagnostico(
+                contexto, tickers_sel, str(params["start_date"]), y_mensual
+            )
 
             tablas_ui = [
                 ("Estadistica Descriptiva de Retornos Mensuales (Todos los Activos)", df_stats_todos),
@@ -332,15 +379,17 @@ class PDFReportExporter:
                         "cuadro_indicadores": contexto["cuadro_indicadores"],
                         "cuadro_estrategias": contexto["cuadro_estrategias"],
                         "ruta_tablero": contexto.get("ruta_tablero"),
+                        "imagen_bytes": contexto.get("tablero_bytes"),
                     }
                 }
 
             pdf_bytes = construir_reporte_pdf(
                 parametros=parametros_ui,
-                views_bl=contexto["views_activas_finales"],
+                views_bl=views_activas,
                 figuras_plotly=[],
                 figuras_bytes=figuras_bytes_ui,
-                imagenes_png=imagenes_png_ui,
+                imagenes_png=[],
+                imagenes_png_bytes=imagenes_png_bytes_ui,
                 tablas=tablas_ui,
                 distribuciones_grid=distribuciones_todos,
                 donas_grid=donas_todos_modelos,
@@ -418,31 +467,42 @@ class PDFReportExporter:
     def _calcular_tabla_estadisticas(tickers_sel: list[str], y_mensual: pd.DataFrame) -> pd.DataFrame:
         filas = []
         for t in tickers_sel:
+            if t not in y_mensual.columns:
+                continue
             s = y_mensual[t].dropna()
+            if s.empty:
+                continue
+            sk = s.skew() if len(s) > 2 else np.nan
+            kt = s.kurt() if len(s) > 3 else np.nan
             filas.append({
                 "Activo": t,
                 "Media Mensual": f"{s.mean() * 100:.2f}%",
                 "Mediana (Q2)": f"{s.median() * 100:.2f}%",
-                "Desv. Estandar": f"{s.std() * 100:.2f}%",
+                "Desv. Estandar": f"{(s.std() if len(s) > 1 else 0.0) * 100:.2f}%",
                 "Minimo": f"{s.min() * 100:.2f}%",
                 "Maximo": f"{s.max() * 100:.2f}%",
                 "VaR 95% (P5)": f"{np.percentile(s, 5) * 100:.2f}%",
                 "Percentil 95%": f"{np.percentile(s, 95) * 100:.2f}%",
-                "Asimetria": f"{s.skew():.3f}",
-                "Curtosis": f"{s.kurt():.3f}",
+                "Asimetria": f"{sk:.3f}" if pd.notna(sk) else "N/A",
+                "Curtosis": f"{kt:.3f}" if pd.notna(kt) else "N/A",
             })
+        if not filas:
+            return pd.DataFrame()
         return pd.DataFrame(filas).set_index("Activo")
 
     @staticmethod
     def _generar_barras_modelos_bytes(df_pesos: pd.DataFrame, y_mensual: pd.DataFrame) -> list[tuple[str, bytes]]:
-        cov_anual = y_mensual.cov() * 12
+        cov_anual = y_mensual[df_pesos.index].cov() * 12
         activos_tuple = tuple(str(a) for a in df_pesos.index)
         barras = []
         for mod_nombre in df_pesos.columns:
             w_m = df_pesos[mod_nombre].values
-            vol_m = np.sqrt(w_m.T @ cov_anual.values @ w_m)
-            mrc_m = (cov_anual.values @ w_m) / vol_m
-            rc_pct_m = (w_m * mrc_m) / vol_m * 100
+            vol_m = float(np.sqrt(max(float(w_m.T @ cov_anual.values @ w_m), 0.0)))
+            if vol_m > 0:
+                mrc_m = (cov_anual.values @ w_m) / vol_m
+                rc_pct_m = (w_m * mrc_m) / vol_m * 100
+            else:
+                rc_pct_m = np.zeros_like(w_m, dtype=float)
 
             img_bytes = _render_barras_riesgo_mpl(
                 mod_nombre,
@@ -454,18 +514,35 @@ class PDFReportExporter:
         return barras
 
     @staticmethod
-    def _recopilar_pngs() -> list[tuple[str, str]]:
-        imagenes = []
-        for clave, titulo_png in [
-            ("cluster", "Clustermap Jerarquico"),
-            ("correlacion", "Matriz de Correlacion"),
-            ("beta", "Diagnostico de Riesgo Sistematico (Beta vs. R2)"),
-            ("incertidumbre", "Incertidumbre de Estimacion y No-Normalidad"),
-            ("altman", "Diagnostico de Solvencia Financiera (Altman Z-Score)"),
-            ("frontera", "Frontera Eficiente"),
-            ("security_market_line", "Security Market Line (SML)"),
-        ]:
-            encontrados = glob.glob(os.path.join(config.OUTPUT_DIR, "**", f"*{clave}*.png"), recursive=True)
-            if encontrados:
-                imagenes.append((titulo_png, encontrados[0]))
+    def _recopilar_imagenes_diagnostico(
+        contexto: dict,
+        tickers_sel: list[str],
+        start_str: str,
+        y_mensual: pd.DataFrame,
+    ) -> list[tuple[str, bytes]]:
+        """Recopila imágenes diagnósticas directamente desde bytes cacheados de la sesión actual."""
+        png_riesgo = contexto.get("png_bytes_riesgo") or {}
+        png_opt = contexto.get("png_bytes_opt") or {}
+        imagenes: list[tuple[str, bytes]] = []
+
+        def _leer_fallback(nombre_archivo: str) -> bytes | None:
+            ruta = os.path.join(config.OUTPUT_DIR, nombre_archivo)
+            if os.path.exists(ruta):
+                with open(ruta, "rb") as f:
+                    return f.read()
+            return None
+
+        candidatas = [
+            ("Clustermap Jerarquico", png_riesgo.get("clusters") or _leer_fallback("clusters_activos.png")),
+            ("Matriz de Correlacion", _render_correlacion_mpl(tuple(tickers_sel), start_str, y_mensual)),
+            ("Diagnostico de Riesgo Sistematico (Beta vs. R2)", png_riesgo.get("beta_r2") or _leer_fallback("diagnostico_beta_r2.png")),
+            ("Incertidumbre de Estimacion y No-Normalidad", png_riesgo.get("incertidumbre") or _leer_fallback("incertidumbre_y_no_normalidad.png")),
+            ("Diagnostico de Solvencia Financiera (Altman Z-Score)", png_riesgo.get("altman")),
+            ("Frontera Eficiente y Comparacion de Modelos", png_opt.get("frontera_eficiente") or _leer_fallback("frontera_eficiente.png")),
+            ("Impacto de Restriccion de Ventas en Corto", png_opt.get("frontera_short") or _leer_fallback("comparacion_fronteras_short_sales.png")),
+            ("Security Market Line (SML)", contexto.get("sml_png_bytes") or _leer_fallback("security_market_line.png")),
+        ]
+        for titulo, data_bytes in candidatas:
+            if data_bytes:
+                imagenes.append((titulo, data_bytes))
         return imagenes
